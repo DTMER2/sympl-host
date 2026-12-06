@@ -4,13 +4,15 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 
 import { asNotesError } from "./lib/errors.js";
+import { describeLocation, setLocation } from "./lib/location.js";
 import { Vault } from "./lib/vault.js";
 
 const HOST_VERSION = "0.1.0";
 const MAX_CHUNK_BYTES = 600_000;
 const DEBUG = Boolean(process.env.SYMPL_DEBUG || process.env.YAML_NOTES_DEBUG);
 
-const vault = new Vault();
+// 保存先の切り替え（setLocation）で入れ替える
+let vault = new Vault();
 let watcher = null;
 let indexWatcher = null;
 let pollTimer = null;
@@ -288,6 +290,28 @@ async function handleMessage(message) {
         await startWatching();
         respond(id, { watching: true, root: vault.root });
         return;
+
+      case "getLocation":
+        respond(id, describeLocation(vault.root));
+        return;
+
+      case "setLocation": {
+        const info = await setLocation({
+          base: message.base,
+          rootName: message.rootName,
+          path: message.path,
+          confirm: message.confirm,
+        });
+        if (info.root !== vault.root) {
+          // 古い保存先の変更通知を止めて、新しい保存先を見張り直す
+          const watching = Boolean(watcher || pollTimer);
+          stopWatching();
+          vault = new Vault(info.root);
+          if (watching) await startWatching();
+        }
+        respond(id, info);
+        return;
+      }
 
       case "ping":
         respond(id, { at: Date.now(), root: vault.root });

@@ -2,10 +2,11 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
-import { Vault } from "./lib/vault.js";
+import { followingVault } from "./lib/following-vault.js";
 import { registerTools } from "./tools.js";
 
-const vault = new Vault();
+// 拡張の「保存先」で切り替えたら、次の呼び出しから新しい保存先を使う
+const vault = followingVault();
 const server = new McpServer(
   { name: "sympl", version: "0.1.0" },
   {
