@@ -147,6 +147,16 @@ async function startPolling() {
 async function startWatching() {
   if (watcher || pollTimer) return;
   await vault.ensure();
+
+  // Linux の再帰 fs.watch（Node 20/22）は、ファイルの inode を見張る。Vault は
+  // 一時ファイル + rename で保存するので、一度保存したファイルはそれ以降の変更が
+  // 通知されなくなる（CI で確認）。Linux では確実なポーリングを使う
+  if (process.platform === "linux") {
+    await startPolling();
+    debug("polling", vault.docsDir);
+    return;
+  }
+
   lastSignature = await collectSignature();
 
   try {
