@@ -1,0 +1,26 @@
+{
+  "title": "内分泌・代謝 まとめ",
+  "tabs": [
+    { "title": "糖尿病", "file": "tabs/diabetes.yaml" },
+    { "title": "脂質異常症", "file": "tabs/lipids.yaml" },
+    { "title": "下垂体", "file": "tabs/pituitary.yaml" },
+    { "title": "副腎", "file": "tabs/adrenal.yaml" },
+    { "title": "肥満・体重・症候", "file": "tabs/obesity.yaml" }
+  ],
+  "images": [
+    {
+      "id": "img-pituitary-mri",
+      "file": "media/pituitary-mri.png",
+      "mimeType": "image/png",
+      "width": 1200,
+      "height": 896
+    },
+    {
+      "id": "img-adrenal-ct-diff",
+      "file": "media/adrenal-ct-diff.png",
+      "mimeType": "image/png",
+      "width": 1376,
+      "height": 768
+    }
+  ]
+}

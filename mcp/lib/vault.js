@@ -1,0 +1,1427 @@
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+
+import { resolveVaultPath } from "./config.js";
+import { NotesError, assert } from "./errors.js";
+import { validateYaml } from "./yaml.js";
+
+export const SCHEMA_VERSION = 1;
+export const DEFAULT_DOC_TITLE = "無題のドキュメント";
+export const MAX_TAB_BYTES = 2 * 1024 * 1024;
+export const MAX_TOTAL_BYTES = 20 * 1024 * 1024;
+export const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
+
+const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const IMAGE_ID_PATTERN = /^img-[A-Za-z0-9_-]{1,120}$/;
+const IMAGE_EXTENSIONS = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/avif": "avif",
+};
+const LOCK_TIMEOUT_MS = 5000;
+const LOCK_STALE_MS = 30000;
+const LOCK_RETRY_MS = 30;
+
+export function now() {
+  return Date.now();
+}
+
+export function hashContent(content) {
+  return `sha256:${createHash("sha256").update(content, "utf8").digest("hex")}`;
+}
+
+export function createDocId() {
+  return `doc-${randomUUID()}`;
+}
+
+export function createTabId() {
+  return `tab-${randomUUID()}`;
+}
+
+export function isSafeId(value) {
+  return typeof value === "string" && ID_PATTERN.test(value);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function clampText(value, max) {
+  const text = typeof value === "string" ? value : "";
+  return text.length > max ? text.slice(0, max) : text;
+}
+
+function cleanTitle(value, fallback) {
+  const text = typeof value === "string" ? value.trim() : "";
+  return text ? text.slice(0, 120) : fallback;
+}
+
+function safeNumber(value, fallback) {
+  return Number.isFinite(value) ? value : fallback;
+}
+
+async function atomicWrite(file, content) {
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const temp = `${file}.tmp-${process.pid}-${Math.random()
+    .toString(36)
+    .slice(2)}`;
+  await fs.writeFile(temp, content, "utf8");
+  await fs.rename(temp, file);
+}
+
+async function atomicWriteBuffer(file, buffer) {
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const temp = `${file}.tmp-${process.pid}-${Math.random()
+    .toString(36)
+    .slice(2)}`;
+  await fs.writeFile(temp, buffer);
+  await fs.rename(temp, file);
+}
+
+function createImageId() {
+  return `img-${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+}
+
+function assertImageId(value) {
+  assert(
+    typeof value === "string" && IMAGE_ID_PATTERN.test(value),
+    "INVALID_ARGUMENT",
+    `不正な画像 ID: ${value}`
+  );
+  return value;
+}
+
+function normalizeImageData(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  const match = text.match(/^data:[^;]+;base64,(.*)$/s);
+  const base64 = (match ? match[1] : text).replace(/\s+/g, "");
+  assert(
+    base64.length > 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(base64),
+    "INVALID_ARGUMENT",
+    "画像データは base64 で指定してください"
+  );
+  const buffer = Buffer.from(base64, "base64");
+  assert(
+    buffer.length > 0,
+    "INVALID_ARGUMENT",
+    "画像データが空です"
+  );
+  assert(
+    buffer.length <= MAX_IMAGE_BYTES,
+    "TOO_LARGE",
+    `画像が大きすぎます（上限 ${Math.round(MAX_IMAGE_BYTES / 1024 / 1024)}MB）`
+  );
+  return { buffer };
+}
+
+function detectImageType(buffer, fallback = "image/png") {
+  if (
+    buffer.length >= 8 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47
+  ) {
+    return "image/png";
+  }
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    buffer.length >= 12 &&
+    buffer.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buffer.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  if (buffer.subarray(0, 6).toString("ascii") === "GIF87a" ||
+      buffer.subarray(0, 6).toString("ascii") === "GIF89a") {
+    return "image/gif";
+  }
+  return fallback;
+}
+
+async function readIfExists(file) {
+  try {
+    return await fs.readFile(file, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+function emptyIndex() {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    documents: [],
+    ui: { activeDocumentId: null },
+  };
+}
+
+function normalizeIndex(raw) {
+  if (!raw || typeof raw !== "object") {
+    throw new NotesError("IO_ERROR", "index.json の形式が不正です");
+  }
+
+  const documents = [];
+  const docIds = new Set();
+  const tabIds = new Set();
+
+  for (const rawDoc of Array.isArray(raw.documents) ? raw.documents : []) {
+    if (!rawDoc || typeof rawDoc !== "object") continue;
+    if (!isSafeId(rawDoc.id) || docIds.has(rawDoc.id)) continue;
+
+    const tabs = [];
+    for (const rawTab of Array.isArray(rawDoc.tabs) ? rawDoc.tabs : []) {
+      if (!rawTab || typeof rawTab !== "object") continue;
+      if (!isSafeId(rawTab.id) || tabIds.has(rawTab.id)) continue;
+      const createdAt = safeNumber(rawTab.createdAt, now());
+      tabs.push({
+        id: rawTab.id,
+        title: cleanTitle(rawTab.title, `タブ ${tabs.length + 1}`),
+        createdAt,
+        updatedAt: safeNumber(rawTab.updatedAt, createdAt),
+      });
+      tabIds.add(rawTab.id);
+    }
+
+    const createdAt = safeNumber(rawDoc.createdAt, now());
+    const activeTabId = tabs.some((tab) => tab.id === rawDoc.activeTabId)
+      ? rawDoc.activeTabId
+      : tabs[0]?.id ?? null;
+
+    documents.push({
+      id: rawDoc.id,
+      title: cleanTitle(rawDoc.title, DEFAULT_DOC_TITLE),
+      activeTabId,
+      createdAt,
+      updatedAt: safeNumber(rawDoc.updatedAt, createdAt),
+      tabs,
+    });
+    docIds.add(rawDoc.id);
+  }
+
+  let activeDocumentId = raw?.ui?.activeDocumentId ?? null;
+  if (!documents.some((doc) => doc.id === activeDocumentId)) {
+    activeDocumentId = null;
+  }
+
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    documents,
+    ui: { activeDocumentId },
+  };
+}
+
+function normalizeIncomingState(value) {
+  const source = value && typeof value === "object" ? value : {};
+  const documents = [];
+  const docIds = new Set();
+  const tabIds = new Set();
+  let totalBytes = 0;
+
+  for (const rawDoc of Array.isArray(source.documents) ? source.documents : []) {
+    if (!rawDoc || typeof rawDoc !== "object") continue;
+    assert(
+      isSafeId(rawDoc.id),
+      "INVALID_ARGUMENT",
+      `ドキュメント ID が不正です: ${rawDoc.id}`
+    );
+    assert(
+      !docIds.has(rawDoc.id),
+      "INVALID_ARGUMENT",
+      `ドキュメント ID が重複しています: ${rawDoc.id}`
+    );
+
+    const tabs = [];
+    for (const rawTab of Array.isArray(rawDoc.tabs) ? rawDoc.tabs : []) {
+      if (!rawTab || typeof rawTab !== "object") continue;
+      assert(
+        isSafeId(rawTab.id),
+        "INVALID_ARGUMENT",
+        `タブ ID が不正です: ${rawTab.id}`
+      );
+      assert(
+        !tabIds.has(rawTab.id),
+        "INVALID_ARGUMENT",
+        `タブ ID が重複しています: ${rawTab.id}`
+      );
+      const content = typeof rawTab.content === "string" ? rawTab.content : "";
+      const bytes = Buffer.byteLength(content, "utf8");
+      assert(
+        bytes <= MAX_TAB_BYTES,
+        "TOO_LARGE",
+        `タブが大きすぎます: ${rawTab.id}`
+      );
+      totalBytes += bytes;
+      assert(
+        totalBytes <= MAX_TOTAL_BYTES,
+        "TOO_LARGE",
+        "ノート全体が大きすぎます"
+      );
+      const createdAt = safeNumber(rawTab.createdAt, now());
+      tabs.push({
+        id: rawTab.id,
+        title: cleanTitle(rawTab.title, `タブ ${tabs.length + 1}`),
+        createdAt,
+        updatedAt: safeNumber(rawTab.updatedAt, createdAt),
+        content,
+      });
+      tabIds.add(rawTab.id);
+    }
+
+    const createdAt = safeNumber(rawDoc.createdAt, now());
+    const activeTabId = tabs.some((tab) => tab.id === rawDoc.activeTabId)
+      ? rawDoc.activeTabId
+      : tabs[0]?.id ?? null;
+
+    documents.push({
+      id: rawDoc.id,
+      title: cleanTitle(rawDoc.title, DEFAULT_DOC_TITLE),
+      activeTabId,
+      createdAt,
+      updatedAt: safeNumber(rawDoc.updatedAt, createdAt),
+      tabs,
+    });
+    docIds.add(rawDoc.id);
+  }
+
+  let activeDocumentId = source.activeDocumentId ?? null;
+  if (!documents.some((doc) => doc.id === activeDocumentId)) {
+    activeDocumentId = null;
+  }
+
+  return { documents, activeDocumentId };
+}
+
+function summaryTab(tab, hash = undefined) {
+  return {
+    id: tab.id,
+    title: tab.title,
+    createdAt: tab.createdAt,
+    updatedAt: tab.updatedAt,
+    ...(hash !== undefined ? { hash } : {}),
+  };
+}
+
+function summaryDoc(doc) {
+  return {
+    id: doc.id,
+    title: doc.title,
+    activeTabId: doc.activeTabId,
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt,
+    tabCount: doc.tabs.length,
+    tabs: doc.tabs.map((tab) => summaryTab(tab)),
+  };
+}
+
+export class Vault {
+  constructor(root = resolveVaultPath(), options = {}) {
+    this.root = path.resolve(root);
+    this.historyLimit = Number.isInteger(options.historyLimit)
+      ? options.historyLimit
+      : 20;
+  }
+
+  get indexPath() {
+    return path.join(this.root, "index.json");
+  }
+
+  get docsDir() {
+    return path.join(this.root, "docs");
+  }
+
+  get historyDir() {
+    return path.join(this.root, ".history");
+  }
+
+  get imagesDir() {
+    return path.join(this.root, "images");
+  }
+
+  get trashDir() {
+    return path.join(this.root, ".trash");
+  }
+
+  docDir(docId) {
+    assert(isSafeId(docId), "INVALID_ARGUMENT", `不正なドキュメント ID: ${docId}`);
+    return path.join(this.docsDir, docId);
+  }
+
+  tabPath(docId, tabId) {
+    assert(isSafeId(tabId), "INVALID_ARGUMENT", `不正なタブ ID: ${tabId}`);
+    return path.join(this.docDir(docId), `${tabId}.yaml`);
+  }
+
+  async ensure() {
+    await fs.mkdir(this.docsDir, { recursive: true });
+    await fs.mkdir(this.historyDir, { recursive: true });
+    await fs.mkdir(this.trashDir, { recursive: true });
+    await fs.mkdir(this.imagesDir, { recursive: true });
+    try {
+      await fs.writeFile(
+        this.indexPath,
+        `${JSON.stringify(emptyIndex(), null, 2)}\n`,
+        { encoding: "utf8", flag: "wx" }
+      );
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+    }
+  }
+
+  async readIndex() {
+    await this.ensure();
+    const raw = await readIfExists(this.indexPath);
+    if (raw === null) return emptyIndex();
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      throw new NotesError(
+        "IO_ERROR",
+        `index.json を読み込めません: ${error.message}`
+      );
+    }
+    return normalizeIndex(parsed);
+  }
+
+  async writeIndex(index) {
+    await atomicWrite(this.indexPath, `${JSON.stringify(index, null, 2)}\n`);
+  }
+
+  imageMetadataPath(imageId) {
+    assertImageId(imageId);
+    return path.join(this.imagesDir, `${imageId}.json`);
+  }
+
+  async readImageMetadata(imageId) {
+    assertImageId(imageId);
+    const raw = await readIfExists(this.imageMetadataPath(imageId));
+    if (raw === null) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || parsed.id !== imageId) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  async putImage({ id, data, mimeType, width, height } = {}) {
+    await this.ensure();
+    const imageId = id ? assertImageId(id) : createImageId();
+    const { buffer } = normalizeImageData(data);
+    const detected = detectImageType(buffer);
+    const type =
+      typeof mimeType === "string" && IMAGE_EXTENSIONS[mimeType]
+        ? mimeType
+        : detected;
+    const ext = IMAGE_EXTENSIONS[type] || IMAGE_EXTENSIONS["image/png"];
+    const fileName = `${imageId}.${ext}`;
+    const metadata = {
+      id: imageId,
+      ext,
+      type,
+      width: Number.isFinite(width) && width > 0 ? Math.round(width) : null,
+      height: Number.isFinite(height) && height > 0 ? Math.round(height) : null,
+      size: buffer.length,
+      createdAt: now(),
+    };
+
+    await atomicWriteBuffer(path.join(this.imagesDir, fileName), buffer);
+    await atomicWrite(
+      this.imageMetadataPath(imageId),
+      `${JSON.stringify(metadata, null, 2)}\n`
+    );
+
+    return metadata;
+  }
+
+  async getImage(imageId) {
+    await this.ensure();
+    assertImageId(imageId);
+
+    let metadata = await this.readImageMetadata(imageId);
+    if (!metadata) {
+      const entries = await fs.readdir(this.imagesDir).catch(() => []);
+      const fileName = entries.find(
+        (name) => name.startsWith(`${imageId}.`) && !name.endsWith(".json")
+      );
+      if (!fileName) {
+        throw new NotesError("NOT_FOUND", `画像が見つかりません: ${imageId}`);
+      }
+      const ext = path.extname(fileName).slice(1);
+      const type =
+        Object.entries(IMAGE_EXTENSIONS).find(([, value]) => value === ext)?.[0] ||
+        "image/png";
+      metadata = { id: imageId, ext, type, width: null, height: null, createdAt: null };
+    }
+
+    let buffer;
+    try {
+      buffer = await fs.readFile(
+        path.join(this.imagesDir, `${imageId}.${metadata.ext}`)
+      );
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        throw new NotesError("NOT_FOUND", `画像が見つかりません: ${imageId}`);
+      }
+      throw error;
+    }
+    return {
+      ...metadata,
+      size: buffer.length,
+      data: buffer.toString("base64"),
+    };
+  }
+
+  async listImages() {
+    await this.ensure();
+    const entries = await fs.readdir(this.imagesDir).catch(() => []);
+    const images = [];
+    for (const name of entries) {
+      if (!name.endsWith(".json")) continue;
+      const imageId = name.slice(0, -5);
+      if (!IMAGE_ID_PATTERN.test(imageId)) continue;
+      const metadata = await this.readImageMetadata(imageId).catch(() => null);
+      if (metadata) images.push(metadata);
+    }
+    images.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    return { images, count: images.length };
+  }
+
+  async withLock(fn) {
+    await this.ensure();
+    const lockPath = path.join(this.root, ".lock");
+    const startedAt = Date.now();
+    let handle = null;
+
+    while (!handle) {
+      try {
+        handle = await fs.open(lockPath, "wx");
+      } catch (error) {
+        if (error?.code !== "EEXIST") throw error;
+        try {
+          const stat = await fs.stat(lockPath);
+          if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+            await fs.unlink(lockPath).catch(() => {});
+            continue;
+          }
+        } catch {
+          // ロックが消えた場合はすぐ再試行する
+        }
+        if (Date.now() - startedAt > LOCK_TIMEOUT_MS) {
+          throw new NotesError(
+            "IO_ERROR",
+            "Vault がロックされています。しばらく待って再試行してください。"
+          );
+        }
+        await sleep(LOCK_RETRY_MS + Math.random() * 20);
+      }
+    }
+
+    try {
+      return await fn();
+    } finally {
+      await handle.close().catch(() => {});
+      await fs.unlink(lockPath).catch(() => {});
+    }
+  }
+
+  async #loadCurrentTabs(index) {
+    const map = new Map();
+
+    for (const doc of index.documents) {
+      for (const tab of doc.tabs) {
+        const file = this.tabPath(doc.id, tab.id);
+        try {
+          const content = await fs.readFile(file, "utf8");
+          map.set(tab.id, {
+            docId: doc.id,
+            meta: tab,
+            content,
+            hash: hashContent(content),
+            exists: true,
+          });
+        } catch (error) {
+          if (error?.code !== "ENOENT") throw error;
+          map.set(tab.id, {
+            docId: doc.id,
+            meta: tab,
+            content: "",
+            hash: null,
+            exists: false,
+          });
+        }
+      }
+    }
+
+    return map;
+  }
+
+  async loadState() {
+    const index = await this.readIndex();
+    const hashes = {};
+    const documents = [];
+
+    for (const doc of index.documents) {
+      const tabs = [];
+      for (const tab of doc.tabs) {
+        const stored = await readIfExists(this.tabPath(doc.id, tab.id));
+        const content = stored ?? "";
+        tabs.push({
+          id: tab.id,
+          title: tab.title,
+          content,
+          createdAt: tab.createdAt,
+          updatedAt: tab.updatedAt,
+        });
+        // ファイルが欠けている場合は hash を返さない。次の保存で空として書き直す。
+        if (stored !== null) hashes[tab.id] = hashContent(content);
+      }
+      documents.push({
+        id: doc.id,
+        title: doc.title,
+        activeTabId: doc.activeTabId,
+        createdAt: doc.createdAt,
+        updatedAt: doc.updatedAt,
+        tabs,
+      });
+    }
+
+    return {
+      ok: true,
+      data: {
+        state: {
+          documents,
+          activeDocumentId: index.ui.activeDocumentId,
+        },
+        hashes,
+        baseDocIds: documents.map((doc) => doc.id),
+        root: this.root,
+      },
+    };
+  }
+
+  async saveState({ state, baseHashes = {}, baseDocIds = [] } = {}) {
+    return this.withLock(async () => {
+      const index = await this.readIndex();
+      const incoming = normalizeIncomingState(state);
+      const current = await this.#loadCurrentTabs(index);
+      const base =
+        baseHashes && typeof baseHashes === "object" ? baseHashes : {};
+      const baseDocSet = new Set(
+        Array.isArray(baseDocIds) ? baseDocIds.filter(isSafeId) : []
+      );
+      const incomingDocIds = new Set(incoming.documents.map((doc) => doc.id));
+      const incomingTabIds = new Set(
+        incoming.documents.flatMap((doc) => doc.tabs.map((tab) => tab.id))
+      );
+
+      const finalDocs = [];
+      const writes = new Map();
+      const deletes = new Map();
+      const conflicts = [];
+      const updated = [];
+      const removed = [];
+      const removedDocuments = [];
+      const hashFor = new Map();
+      const conflictsByDoc = new Map();
+
+      const recordConflict = (docId, tab, cur, deleted) => {
+        conflicts.push({
+          documentId: docId,
+          tabId: tab.id,
+          title: tab.title,
+          content: cur?.content ?? "",
+          hash: cur?.hash ?? null,
+          deleted: Boolean(deleted),
+        });
+        conflictsByDoc.set(docId, true);
+      };
+
+      for (const doc of incoming.documents) {
+        const currentDoc = index.documents.find(
+          (candidate) => candidate.id === doc.id
+        );
+        const wasBaseDoc = baseDocSet.has(doc.id);
+        const outTabs = [];
+
+        for (const tab of doc.tabs) {
+          const cur = current.get(tab.id);
+          const baseHash =
+            typeof base[tab.id] === "string" ? base[tab.id] : null;
+          const localHash = hashContent(tab.content);
+          let finalContentHash = null;
+
+          if (cur?.exists) {
+            if (!baseHash) {
+              if (localHash !== cur.hash) {
+                recordConflict(doc.id, tab, cur, false);
+              }
+              finalContentHash = cur.hash;
+            } else if (localHash === cur.hash) {
+              finalContentHash = cur.hash;
+            } else if (cur.hash === baseHash) {
+              writes.set(tab.id, {
+                docId: doc.id,
+                content: tab.content,
+                hash: localHash,
+              });
+              finalContentHash = localHash;
+            } else if (localHash === baseHash) {
+              updated.push({
+                documentId: doc.id,
+                tabId: tab.id,
+                content: cur.content,
+                hash: cur.hash,
+              });
+              finalContentHash = cur.hash;
+            } else {
+              recordConflict(doc.id, tab, cur, false);
+              finalContentHash = cur.hash;
+            }
+          } else if (baseHash) {
+            if (localHash === baseHash) {
+              removed.push(tab.id);
+              continue;
+            }
+            recordConflict(doc.id, tab, cur, true);
+            continue;
+          } else {
+            writes.set(tab.id, {
+              docId: doc.id,
+              content: tab.content,
+              hash: localHash,
+            });
+            finalContentHash = localHash;
+          }
+
+          if (outTabs.some((candidate) => candidate.id === tab.id)) continue;
+          outTabs.push({
+            id: tab.id,
+            title: tab.title,
+            createdAt: cur?.meta?.createdAt ?? tab.createdAt,
+            updatedAt: tab.updatedAt,
+          });
+          if (finalContentHash !== null) hashFor.set(tab.id, finalContentHash);
+        }
+
+        // エディタで削除されたタブと、編集中に外部で追加されたタブを分ける
+        if (currentDoc) {
+          for (const meta of currentDoc.tabs) {
+            if (incomingTabIds.has(meta.id)) continue;
+            if (outTabs.some((tab) => tab.id === meta.id)) continue;
+
+            if (Object.prototype.hasOwnProperty.call(base, meta.id)) {
+              deletes.set(meta.id, { docId: currentDoc.id });
+              removed.push(meta.id);
+            } else {
+              const cur = current.get(meta.id);
+              outTabs.push({ ...meta });
+              if (cur?.hash) hashFor.set(meta.id, cur.hash);
+            }
+          }
+        }
+
+        if (outTabs.length === 0) {
+          if (conflictsByDoc.has(doc.id)) {
+            // 競合コピーをエディタが作るまで、空のドキュメントとして残す
+            finalDocs.push({
+              id: doc.id,
+              title: doc.title,
+              activeTabId: null,
+              createdAt: currentDoc?.createdAt ?? doc.createdAt,
+              updatedAt: doc.updatedAt,
+              tabs: [],
+            });
+            continue;
+          }
+          if (currentDoc || wasBaseDoc) removedDocuments.push(doc.id);
+          continue;
+        }
+
+        const activeTabId = outTabs.some((tab) => tab.id === doc.activeTabId)
+          ? doc.activeTabId
+          : outTabs[0].id;
+
+        finalDocs.push({
+          id: doc.id,
+          title: doc.title,
+          activeTabId,
+          createdAt: currentDoc?.createdAt ?? doc.createdAt,
+          updatedAt: doc.updatedAt,
+          tabs: outTabs,
+        });
+      }
+
+      // エディタが知らないドキュメント（MCP が追加したもの）は残す。
+      // ただし baseDocIds にあり、エディタから消えたものは削除対象にする。
+      for (const currentDoc of index.documents) {
+        if (incomingDocIds.has(currentDoc.id)) continue;
+        const wasBaseDoc = baseDocSet.has(currentDoc.id);
+        const keptTabs = [];
+
+        for (const meta of currentDoc.tabs) {
+          if (wasBaseDoc && Object.prototype.hasOwnProperty.call(base, meta.id)) {
+            deletes.set(meta.id, { docId: currentDoc.id });
+            removed.push(meta.id);
+          } else {
+            keptTabs.push({ ...meta });
+            const cur = current.get(meta.id);
+            if (cur?.hash) hashFor.set(meta.id, cur.hash);
+          }
+        }
+
+        if (keptTabs.length === 0) {
+          removedDocuments.push(currentDoc.id);
+          continue;
+        }
+
+        finalDocs.push({
+          ...currentDoc,
+          tabs: keptTabs,
+          activeTabId: keptTabs.some(
+            (tab) => tab.id === currentDoc.activeTabId
+          )
+            ? currentDoc.activeTabId
+            : keptTabs[0].id,
+        });
+      }
+
+      for (const [tabId, op] of writes) {
+        const file = this.tabPath(op.docId, tabId);
+        const prev = current.get(tabId);
+        if (prev?.exists) {
+          await this.#snapshot(op.docId, tabId, prev.content);
+        }
+        await atomicWrite(file, op.content);
+      }
+
+      for (const [tabId, op] of deletes) {
+        await this.#trashTab(op.docId, tabId, current.get(tabId));
+      }
+
+      for (const doc of finalDocs) {
+        for (const tab of doc.tabs) {
+          if (hashFor.has(tab.id)) continue;
+          const file = this.tabPath(doc.id, tab.id);
+          try {
+            hashFor.set(tab.id, hashContent(await fs.readFile(file, "utf8")));
+          } catch {
+            hashFor.set(tab.id, hashContent(""));
+          }
+        }
+      }
+
+      const activeDocumentId = finalDocs.some(
+        (doc) => doc.id === incoming.activeDocumentId
+      )
+        ? incoming.activeDocumentId
+        : finalDocs.some((doc) => doc.id === index.ui.activeDocumentId)
+          ? index.ui.activeDocumentId
+          : finalDocs[0]?.id ?? null;
+
+      const nextIndex = {
+        schemaVersion: SCHEMA_VERSION,
+        documents: finalDocs,
+        ui: { activeDocumentId },
+      };
+      await this.writeIndex(nextIndex);
+
+      return {
+        ok: true,
+        data: {
+          hashes: Object.fromEntries(hashFor),
+          conflicts,
+          updated,
+          removed: [...new Set(removed)],
+          removedDocuments: [...new Set(removedDocuments)],
+          documents: finalDocs.map(summaryDoc),
+          activeDocumentId,
+        },
+      };
+    });
+  }
+
+  async importState(state) {
+    return this.withLock(async () => {
+      const index = await this.readIndex();
+      assert(
+        index.documents.length === 0,
+        "CONFLICT",
+        "Vault に既にノートがあります。import は空の Vault にだけ実行できます。"
+      );
+
+      const incoming = normalizeIncomingState(state);
+      const documents = [];
+
+      for (const doc of incoming.documents) {
+        const tabs = doc.tabs.length > 0 ? doc.tabs : [
+          {
+            id: createTabId(),
+            title: "タブ 1",
+            content: "",
+            createdAt: now(),
+            updatedAt: now(),
+          },
+        ];
+        for (const tab of tabs) {
+          await atomicWrite(this.tabPath(doc.id, tab.id), tab.content);
+        }
+        documents.push({
+          id: doc.id,
+          title: doc.title,
+          activeTabId: tabs.some((tab) => tab.id === doc.activeTabId)
+            ? doc.activeTabId
+            : tabs[0].id,
+          createdAt: doc.createdAt,
+          updatedAt: doc.updatedAt,
+          tabs: tabs.map(({ content, ...meta }) => meta),
+        });
+      }
+
+      await this.writeIndex({
+        schemaVersion: SCHEMA_VERSION,
+        documents,
+        ui: {
+          activeDocumentId: documents.some(
+            (doc) => doc.id === incoming.activeDocumentId
+          )
+            ? incoming.activeDocumentId
+            : null,
+        },
+      });
+
+      return this.loadState();
+    });
+  }
+
+  async listDocuments({ query = "", limit = 100 } = {}) {
+    const index = await this.readIndex();
+    const needle = String(query || "").trim().toLowerCase();
+    const documents = [...index.documents]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .filter((doc) => {
+        if (!needle) return true;
+        if (doc.title.toLowerCase().includes(needle)) return true;
+        return doc.tabs.some((tab) =>
+          tab.title.toLowerCase().includes(needle)
+        );
+      })
+      .slice(0, Math.max(1, Math.min(500, Number(limit) || 100)))
+      .map(summaryDoc);
+
+    return {
+      ok: true,
+      data: { documents, root: this.root },
+    };
+  }
+
+  async getDocument(documentId) {
+    assert(isSafeId(documentId), "INVALID_ARGUMENT", "documentId が不正です");
+    const index = await this.readIndex();
+    const doc = index.documents.find((candidate) => candidate.id === documentId);
+    assert(doc, "NOT_FOUND", `ドキュメントが見つかりません: ${documentId}`);
+
+    const tabs = [];
+    for (const tab of doc.tabs) {
+      const content = await readIfExists(this.tabPath(doc.id, tab.id));
+      tabs.push(
+        summaryTab(tab, content === null ? null : hashContent(content))
+      );
+    }
+
+    return {
+      ok: true,
+      data: {
+        document: {
+          id: doc.id,
+          title: doc.title,
+          activeTabId: doc.activeTabId,
+          createdAt: doc.createdAt,
+          updatedAt: doc.updatedAt,
+          tabs,
+        },
+      },
+    };
+  }
+
+  async #findTab(tabId) {
+    assert(isSafeId(tabId), "INVALID_ARGUMENT", `tabId が不正です: ${tabId}`);
+    const index = await this.readIndex();
+    for (const doc of index.documents) {
+      const tab = doc.tabs.find((candidate) => candidate.id === tabId);
+      if (tab) return { index, doc, tab };
+    }
+    throw new NotesError("NOT_FOUND", `タブが見つかりません: ${tabId}`);
+  }
+
+  async readTab(tabId, { offset = 0, limit = 2000 } = {}) {
+    const { doc, tab } = await this.#findTab(tabId);
+    const content = (await readIfExists(this.tabPath(doc.id, tab.id))) ?? "";
+    const lines = content.split("\n");
+    const start = Math.max(0, Math.floor(Number(offset) || 0));
+    const max = Math.max(1, Math.min(5000, Math.floor(Number(limit) || 2000)));
+    const end = Math.min(lines.length, start + max);
+    const slice = lines.slice(start, end);
+
+    return {
+      ok: true,
+      data: {
+        documentId: doc.id,
+        documentTitle: doc.title,
+        tabId: tab.id,
+        title: tab.title,
+        content: slice.join("\n"),
+        hash: hashContent(content),
+        updatedAt: tab.updatedAt,
+        totalLines: lines.length,
+        offset: start,
+        limit: end - start,
+        truncated: start > 0 || end < lines.length,
+      },
+    };
+  }
+
+  async createDocument({ title, tabs } = {}) {
+    return this.withLock(async () => {
+      const index = await this.readIndex();
+      const createdAt = now();
+      const docId = createDocId();
+      const inputTabs =
+        Array.isArray(tabs) && tabs.length > 0
+          ? tabs
+          : [{ title: "タブ 1", content: "" }];
+
+      assert(inputTabs.length <= 100, "INVALID_ARGUMENT", "タブが多すぎます");
+
+      const metaTabs = [];
+      let totalBytes = 0;
+
+      for (let i = 0; i < inputTabs.length; i += 1) {
+        const input = inputTabs[i] ?? {};
+        const tabId = createTabId();
+        const content = typeof input.content === "string" ? input.content : "";
+        const bytes = Buffer.byteLength(content, "utf8");
+        assert(bytes <= MAX_TAB_BYTES, "TOO_LARGE", "タブが大きすぎます");
+        totalBytes += bytes;
+        assert(
+          totalBytes <= MAX_TOTAL_BYTES,
+          "TOO_LARGE",
+          "ノート全体が大きすぎます"
+        );
+        await atomicWrite(this.tabPath(docId, tabId), content);
+        metaTabs.push({
+          id: tabId,
+          title: cleanTitle(input.title, `タブ ${i + 1}`),
+          createdAt,
+          updatedAt: createdAt,
+        });
+      }
+
+      const doc = {
+        id: docId,
+        title: cleanTitle(title, DEFAULT_DOC_TITLE),
+        activeTabId: metaTabs[0].id,
+        createdAt,
+        updatedAt: createdAt,
+        tabs: metaTabs,
+      };
+      index.documents.unshift(doc);
+      if (!index.ui.activeDocumentId) index.ui.activeDocumentId = doc.id;
+      await this.writeIndex(index);
+
+      const hashes = {};
+      for (let i = 0; i < metaTabs.length; i += 1) {
+        hashes[metaTabs[i].id] = hashContent(
+          typeof inputTabs[i]?.content === "string" ? inputTabs[i].content : ""
+        );
+      }
+
+      return {
+        ok: true,
+        data: { document: summaryDoc(doc), hashes },
+      };
+    });
+  }
+
+  async updateDocument(documentId, { title } = {}) {
+    return this.withLock(async () => {
+      const index = await this.readIndex();
+      const doc = index.documents.find((candidate) => candidate.id === documentId);
+      assert(doc, "NOT_FOUND", `ドキュメントが見つかりません: ${documentId}`);
+      const nextTitle = cleanTitle(title, doc.title);
+      if (nextTitle !== doc.title) {
+        doc.title = nextTitle;
+        doc.updatedAt = now();
+        await this.writeIndex(index);
+      }
+      return { ok: true, data: { document: summaryDoc(doc) } };
+    });
+  }
+
+  async deleteDocument(documentId) {
+    return this.withLock(async () => {
+      const index = await this.readIndex();
+      const position = index.documents.findIndex(
+        (candidate) => candidate.id === documentId
+      );
+      assert(position >= 0, "NOT_FOUND", `ドキュメントが見つかりません: ${documentId}`);
+      const doc = index.documents[position];
+
+      const tabs = [];
+      for (const tab of doc.tabs) {
+        const content =
+          (await readIfExists(this.tabPath(doc.id, tab.id))) ?? "";
+        tabs.push({ ...tab, content });
+      }
+
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      await atomicWrite(
+        path.join(this.trashDir, `${stamp}-doc-${doc.id}.json`),
+        `${JSON.stringify({ kind: "document", document: doc, tabs }, null, 2)}\n`
+      );
+
+      for (const tab of doc.tabs) {
+        await fs.unlink(this.tabPath(doc.id, tab.id)).catch(() => {});
+      }
+      await fs.rmdir(this.docDir(doc.id)).catch(() => {});
+
+      index.documents.splice(position, 1);
+      if (index.ui.activeDocumentId === doc.id) {
+        index.ui.activeDocumentId = index.documents[0]?.id ?? null;
+      }
+      await this.writeIndex(index);
+
+      return {
+        ok: true,
+        data: { deleted: true, documentId: doc.id, title: doc.title },
+      };
+    });
+  }
+
+  async createTab(documentId, { title, content = "", index: position } = {}) {
+    return this.withLock(async () => {
+      const vaultIndex = await this.readIndex();
+      const doc = vaultIndex.documents.find(
+        (candidate) => candidate.id === documentId
+      );
+      assert(doc, "NOT_FOUND", `ドキュメントが見つかりません: ${documentId}`);
+      assert(
+        typeof content === "string",
+        "INVALID_ARGUMENT",
+        "content は文字列で指定してください"
+      );
+      assert(
+        Buffer.byteLength(content, "utf8") <= MAX_TAB_BYTES,
+        "TOO_LARGE",
+        "タブが大きすぎます"
+      );
+
+      const timestamp = now();
+      const tab = {
+        id: createTabId(),
+        title: cleanTitle(title, `タブ ${doc.tabs.length + 1}`),
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      };
+      await atomicWrite(this.tabPath(doc.id, tab.id), content);
+
+      const at = Number.isFinite(position)
+        ? Math.max(0, Math.min(doc.tabs.length, Math.floor(position)))
+        : doc.tabs.length;
+      doc.tabs.splice(at, 0, tab);
+      doc.updatedAt = timestamp;
+      await this.writeIndex(vaultIndex);
+
+      return {
+        ok: true,
+        data: {
+          documentId: doc.id,
+          tab: summaryTab(tab, hashContent(content)),
+          content,
+        },
+      };
+    });
+  }
+
+  async editTab({
+    tabId,
+    baseHash,
+    mode,
+    content,
+    oldText,
+    newText,
+    replaceAll = false,
+    text,
+    afterLine,
+    title,
+    strict = false,
+  } = {}) {
+    return this.withLock(async () => {
+      assert(isSafeId(tabId), "INVALID_ARGUMENT", "tabId が不正です");
+      assert(
+        typeof baseHash === "string" && baseHash.length > 0,
+        "INVALID_ARGUMENT",
+        "baseHash が必要です。notes_read_tab で取得してください"
+      );
+
+      const index = await this.readIndex();
+      let doc = null;
+      let tab = null;
+      for (const candidate of index.documents) {
+        const found = candidate.tabs.find((item) => item.id === tabId);
+        if (found) {
+          doc = candidate;
+          tab = found;
+          break;
+        }
+      }
+      assert(doc && tab, "NOT_FOUND", `タブが見つかりません: ${tabId}`);
+
+      const file = this.tabPath(doc.id, tab.id);
+      const before = await readIfExists(file);
+      assert(before !== null, "NOT_FOUND", "タブのファイルがありません");
+      const currentHash = hashContent(before);
+      if (currentHash !== baseHash) {
+        throw new NotesError(
+          "CONFLICT",
+          "タブが別の場所で更新されています。notes_read_tab で読み直してください。",
+          { tabId, currentHash }
+        );
+      }
+
+      let next = before;
+      if (mode === "replace") {
+        assert(typeof content === "string", "INVALID_ARGUMENT", "content が必要です");
+        next = content;
+      } else if (mode === "replaceText") {
+        assert(
+          typeof oldText === "string" && oldText.length > 0,
+          "INVALID_ARGUMENT",
+          "oldText が必要です"
+        );
+        assert(
+          typeof newText === "string",
+          "INVALID_ARGUMENT",
+          "newText が必要です"
+        );
+        const count = before.split(oldText).length - 1;
+        assert(count > 0, "NOT_FOUND", "oldText が見つかりません");
+        assert(
+          count === 1 || replaceAll,
+          "INVALID_ARGUMENT",
+          `oldText が ${count} 箇所あります。replaceAll を指定するか、より長い文字列を指定してください`
+        );
+        next = replaceAll
+          ? before.split(oldText).join(newText)
+          : before.replace(oldText, newText);
+      } else if (mode === "insert") {
+        assert(typeof text === "string", "INVALID_ARGUMENT", "text が必要です");
+        const lines = before.split("\n");
+        const at = Number.isFinite(afterLine)
+          ? Math.max(0, Math.min(lines.length, Math.floor(afterLine)))
+          : lines.length;
+        const block = text.endsWith("\n") ? text : `${text}\n`;
+        lines.splice(at, 0, ...block.slice(0, -1).split("\n"));
+        next = lines.join("\n");
+      } else {
+        throw new NotesError(
+          "INVALID_ARGUMENT",
+          "mode は replace / replaceText / insert のいずれかです"
+        );
+      }
+
+      assert(
+        Buffer.byteLength(next, "utf8") <= MAX_TAB_BYTES,
+        "TOO_LARGE",
+        "タブが大きすぎます"
+      );
+
+      const validation = validateYaml(next);
+      if (strict && !validation.ok) {
+        throw new NotesError(
+          "INVALID_YAML",
+          "YAML が不正なため保存しませんでした",
+          validation
+        );
+      }
+
+      await this.#snapshot(doc.id, tab.id, before);
+      await atomicWrite(file, next);
+
+      const timestamp = now();
+      tab.updatedAt = timestamp;
+      if (typeof title === "string" && title.trim()) {
+        tab.title = cleanTitle(title, tab.title);
+      }
+      doc.updatedAt = timestamp;
+      await this.writeIndex(index);
+
+      return {
+        ok: true,
+        data: {
+          documentId: doc.id,
+          tabId: tab.id,
+          title: tab.title,
+          hash: hashContent(next),
+          updatedAt: timestamp,
+          validation,
+        },
+      };
+    });
+  }
+
+  async deleteTab(tabId) {
+    return this.withLock(async () => {
+      const { index, doc, tab } = await this.#findTab(tabId);
+      assert(
+        doc.tabs.length > 1,
+        "LAST_TAB",
+        "最後のタブは削除できません。ドキュメントごと削除してください。"
+      );
+
+      const file = this.tabPath(doc.id, tab.id);
+      const content = (await readIfExists(file)) ?? "";
+      await this.#snapshot(doc.id, tab.id, content);
+      await this.#trashTab(doc.id, tab.id, {
+        docId: doc.id,
+        meta: tab,
+        content,
+        exists: true,
+        hash: hashContent(content),
+      });
+
+      doc.tabs = doc.tabs.filter((candidate) => candidate.id !== tab.id);
+      if (doc.activeTabId === tab.id) {
+        doc.activeTabId = doc.tabs[0]?.id ?? null;
+      }
+      doc.updatedAt = now();
+      await this.writeIndex(index);
+
+      return {
+        ok: true,
+        data: {
+          deleted: true,
+          documentId: doc.id,
+          tabId: tab.id,
+          title: tab.title,
+        },
+      };
+    });
+  }
+
+  async moveTab(tabId, position) {
+    return this.withLock(async () => {
+      const { index, doc, tab } = await this.#findTab(tabId);
+      const from = doc.tabs.findIndex((candidate) => candidate.id === tab.id);
+      const to = Math.max(0, Math.min(doc.tabs.length - 1, Math.floor(Number(position))));
+      assert(Number.isFinite(to), "INVALID_ARGUMENT", "index が不正です");
+      doc.tabs.splice(from, 1);
+      doc.tabs.splice(to, 0, tab);
+      doc.updatedAt = now();
+      await this.writeIndex(index);
+      return {
+        ok: true,
+        data: {
+          documentId: doc.id,
+          tabs: doc.tabs.map((item) => summaryTab(item)),
+        },
+      };
+    });
+  }
+
+  async search(query, { documentId = null, limit = 50 } = {}) {
+    const needle = String(query || "").toLowerCase();
+    assert(needle.length > 0, "INVALID_ARGUMENT", "query が必要です");
+    const index = await this.readIndex();
+    const max = Math.max(1, Math.min(200, Number(limit) || 50));
+    const matches = [];
+
+    for (const doc of index.documents) {
+      if (documentId && doc.id !== documentId) continue;
+      for (const tab of doc.tabs) {
+        const content = (await readIfExists(this.tabPath(doc.id, tab.id))) ?? "";
+        const lines = content.split("\n");
+        for (let i = 0; i < lines.length; i += 1) {
+          if (!lines[i].toLowerCase().includes(needle)) continue;
+          matches.push({
+            documentId: doc.id,
+            documentTitle: doc.title,
+            tabId: tab.id,
+            tabTitle: tab.title,
+            line: i + 1,
+            snippet: lines[i].trim().slice(0, 240),
+          });
+          if (matches.length >= max) {
+            return {
+              ok: true,
+              data: { query, matches, truncated: true },
+            };
+          }
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      data: { query, matches, truncated: false },
+    };
+  }
+
+  async validateTab(tabId) {
+    const { doc, tab } = await this.#findTab(tabId);
+    const content = (await readIfExists(this.tabPath(doc.id, tab.id))) ?? "";
+    return {
+      ok: true,
+      data: {
+        tabId: tab.id,
+        documentId: doc.id,
+        ...validateYaml(content),
+      },
+    };
+  }
+
+  validateContent(content) {
+    return { ok: true, data: validateYaml(content) };
+  }
+
+  async #snapshot(docId, tabId, content) {
+    const dir = path.join(this.historyDir, tabId);
+    await fs.mkdir(dir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const file = path.join(
+      dir,
+      `${stamp}-${Math.random().toString(36).slice(2, 8)}.yaml`
+    );
+    await atomicWrite(file, content);
+    const entries = (await fs.readdir(dir)).sort().reverse();
+    for (const old of entries.slice(this.historyLimit)) {
+      await fs.unlink(path.join(dir, old)).catch(() => {});
+    }
+  }
+
+  async #trashTab(docId, tabId, currentEntry = null) {
+    const file = this.tabPath(docId, tabId);
+    const content =
+      currentEntry?.content ?? (await readIfExists(file)) ?? null;
+    if (content === null) return;
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    await atomicWrite(
+      path.join(this.trashDir, `${stamp}-tab-${tabId}.yaml`),
+      content
+    );
+    await fs.unlink(file).catch(() => {});
+    await fs.rmdir(this.docDir(docId)).catch(() => {});
+  }
+}
+
+export function createVault(root, options) {
+  return new Vault(root, options);
+}
