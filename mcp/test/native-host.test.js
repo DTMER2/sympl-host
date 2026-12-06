@@ -17,7 +17,7 @@ test("native messaging host saves, loads and watches the vault", { timeout: 3000
   const vault = await fs.mkdtemp(path.join(os.tmpdir(), "yaml-native-test-"));
   const child = spawn(process.execPath, [HOST], {
     cwd: path.resolve(HERE, ".."),
-    env: { ...process.env, YAML_NOTES_VAULT: vault },
+    env: { ...process.env, SYMPL_VAULT: vault },
     stdio: ["pipe", "pipe", "pipe"],
   });
   t.after(async () => {
@@ -92,7 +92,7 @@ test("native messaging host saves, loads and watches the vault", { timeout: 3000
 
   const hello = await call("hello");
   assert.equal(hello.ok, true);
-  assert.equal(hello.data.host, "yaml-notes-native");
+  assert.equal(hello.data.host, "sympl-host");
 
   const content = "x".repeat(700000) + "\n";
   const docId = "doc-native-test";

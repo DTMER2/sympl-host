@@ -7,7 +7,7 @@ import test from "node:test";
 import { Vault } from "../lib/vault.js";
 
 async function makeVault() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "yaml-notes-test-"));
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "sympl-test-"));
   const vault = new Vault(root);
   await vault.ensure();
   return { vault, root, cleanup: () => fs.rm(root, { recursive: true, force: true }) };

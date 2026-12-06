@@ -58,7 +58,7 @@ async function exists(file) {
 }
 
 // Sympl の MCP サーバー（mcp/server.js）の場所。
-// --mcp <server.js> > 環境変数 YAML_NOTES_MCP > 今いる場所とこのスクリプトから上へたどって探す
+// --mcp <server.js> > 環境変数 SYMPL_MCP（旧名 YAML_NOTES_MCP）> 今いる場所とこのスクリプトから上へたどって探す
 async function findServerUpward(start) {
   let dir = path.resolve(start);
   for (;;) {
@@ -75,14 +75,14 @@ function optionValue(name) {
   return index >= 0 ? process.argv[index + 1] || "" : null;
 }
 
-const serverArg = optionValue("--mcp") ?? process.env.YAML_NOTES_MCP ?? "";
+const serverArg = optionValue("--mcp") ?? (process.env.SYMPL_MCP || process.env.YAML_NOTES_MCP || "");
 const SERVER_PATH = serverArg
   ? path.resolve(expandHome(serverArg))
   : (await findServerUpward(process.cwd())) ?? (await findServerUpward(HERE));
 if (!SERVER_PATH || !(await exists(SERVER_PATH))) {
   console.error(
     "Sympl の MCP サーバー（mcp/server.js）が見つかりません。" +
-      " --mcp <path/to/mcp/server.js> か環境変数 YAML_NOTES_MCP で指定してください。"
+      " --mcp <path/to/mcp/server.js> か環境変数 SYMPL_MCP で指定してください。"
   );
   process.exit(2);
 }
@@ -126,7 +126,7 @@ function fail(message) {
 
 const args = process.argv.slice(2);
 let manifestArg = "";
-let vault = process.env.YAML_NOTES_VAULT || "";
+let vault = process.env.SYMPL_VAULT || process.env.YAML_NOTES_VAULT || "";
 let dryRun = false;
 
 for (let index = 0; index < args.length; index += 1) {
@@ -194,7 +194,7 @@ for (const [index, tab] of manifest.tabs.entries()) {
     if (keys.includes("単元")) {
       fail(
         `タブ「${tabTitle}」の ${docIndex + 1} 番目の文書が \`単元:\` を使っています。` +
-          " 対象名をトップレベルキーにする（writing-yaml-notes の形式）に直してください。"
+          " 対象名をトップレベルキーにする（writing-sympl-notes の形式）に直してください。"
       );
     }
     if (keys.length !== 1) {
@@ -239,10 +239,10 @@ for (const tab of tabs) {
 const transport = new StdioClientTransport({
   command: process.execPath,
   args: [path.join(MCP_ROOT, "server.js")],
-  env: vault ? { ...process.env, YAML_NOTES_VAULT: vault } : { ...process.env },
+  env: vault ? { ...process.env, SYMPL_VAULT: vault } : { ...process.env },
 });
 const client = new Client(
-  { name: "yaml-notes-import", version: "0.0.1" },
+  { name: "sympl-import", version: "0.0.1" },
   { capabilities: {} }
 );
 await client.connect(transport);

@@ -246,7 +246,7 @@ function main() {
   const manifestPath = path.join(manifestDir, `${HOST_NAME}.json`);
   const manifest = {
     name: HOST_NAME,
-    description: "YAML Notes native messaging host",
+    description: "Sympl native messaging host",
     path: wrapper,
     type: "stdio",
     // 既に登録してある拡張（開発版とストア版など）も、引き続き Vault を使えるように残す

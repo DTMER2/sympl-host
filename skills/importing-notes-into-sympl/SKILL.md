@@ -1,6 +1,6 @@
 ---
-name: importing-notes-into-yaml-notes
-description: Use when moving existing material (a Google Doc, Word/docx, Markdown, PDF text, plain study or work notes) into Sympl (YAML notes) through its MCP server (sympl-mcp); triggers include 「Docから取り込む」「このノートをSymplに移す」「1つのドキュメントにまとめて入れる」「画像も含める」.
+name: importing-notes-into-sympl
+description: Use when moving existing material (a Google Doc, Word/docx, Markdown, PDF text, plain study or work notes) into Sympl (YAML notes) through its MCP server (sympl-host); triggers include 「Docから取り込む」「このノートをSymplに移す」「1つのドキュメントにまとめて入れる」「画像も含める」.
 ---
 
 # 資料を Sympl に取り込む
@@ -9,13 +9,13 @@ description: Use when moving existing material (a Google Doc, Word/docx, Markdow
 
 手元の資料を、Sympl の**1ドキュメント**（複数タブ）として Vault に入れる。流れは「テキストにする → 構造化する → 画像を保存する → MCP で作る → 確かめる」。
 
-**REQUIRED SUB-SKILL:** 本文の形と、重複の統合は `writing-yaml-notes` に従う。このスキルは取り込みの手順だけを扱う。
+**REQUIRED SUB-SKILL:** 本文の形と、重複の統合は `writing-sympl-notes` に従う。このスキルは取り込みの手順だけを扱う。
 
 ## 前提
 
-- Sympl の MCP サーバー（[sympl-mcp](https://github.com/lactam6/sympl-mcp) の `mcp/server.js`）が AI に登録されていること
+- Sympl の MCP サーバー（[sympl-host](https://github.com/lactam6/sympl-host) の `mcp/server.js`）が AI に登録されていること
 - 付属スクリプトを使う場合は Node.js と、MCP サーバーの依存（`npm --prefix <mcp のディレクトリ> install`）
-- このスキルの `scripts/` は、どのディレクトリからでも実行できる。MCP サーバーは自動で探し、見つからなければ `--mcp <path/to/mcp/server.js>` か環境変数 `YAML_NOTES_MCP` で指定する
+- このスキルの `scripts/` は、どのディレクトリからでも実行できる。MCP サーバーは自動で探し、見つからなければ `--mcp <path/to/mcp/server.js>` か環境変数 `SYMPL_MCP` で指定する
 
 ## 全体の流れ
 
@@ -23,7 +23,7 @@ description: Use when moving existing material (a Google Doc, Word/docx, Markdow
 | --- | --- | --- |
 | 1 | 元資料をテキスト（と画像）にする | 下の表 |
 | 2 | 全文を読み、対象と重複を洗い出す | 読む・検索する |
-| 3 | タブごとの YAML を書く | `writing-yaml-notes` |
+| 3 | タブごとの YAML を書く | `writing-sympl-notes` |
 | 4 | manifest を作り、dry-run で確かめる | `scripts/import-manifest.mjs --dry-run` |
 | 5 | 取り込む（画像 → ドキュメント → 検証） | `scripts/import-manifest.mjs`、または MCP を直接 |
 | 6 | エディタで表示を確かめる | Sympl |
@@ -50,7 +50,7 @@ description: Use when moving existing material (a Google Doc, Word/docx, Markdow
 
 ## 3. タブの YAML を書く
 
-本文の形は `writing-yaml-notes` に従う。1行で済む対象は `対象: 説明`、性質が複数あればマップ。取り込み側で決めるのは、どの内容をどのタブに入れるかだけ。
+本文の形は `writing-sympl-notes` に従う。1行で済む対象は `対象: 説明`、性質が複数あればマップ。取り込み側で決めるのは、どの内容をどのタブに入れるかだけ。
 
 ## 4. manifest と dry-run
 
@@ -102,7 +102,7 @@ notes_validate_yaml { tabId }                      # 全タブ
 | 画像が出ない | ID の綴りと `notes_list_images` を確かめる |
 | 「expected a single document」 | 検証に `loadAll` を使う |
 | 編集で `CONFLICT` | `notes_read_tab` で最新の `hash` を取り、`replaceText` でやり直す |
-| MCP サーバーが見つからない | `--mcp <path/to/mcp/server.js>` か `YAML_NOTES_MCP` を指定する |
+| MCP サーバーが見つからない | `--mcp <path/to/mcp/server.js>` か `SYMPL_MCP` を指定する |
 | 非公開の資料が取れない | 正規の方法で開く。認証を回避しない |
 
 ## ファイル

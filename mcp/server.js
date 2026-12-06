@@ -7,10 +7,10 @@ import { registerTools } from "./tools.js";
 
 const vault = new Vault();
 const server = new McpServer(
-  { name: "yaml-notes", version: "0.1.0" },
+  { name: "sympl", version: "0.1.0" },
   {
     instructions: [
-      "YAML Notes の Vault を操作します。",
+      "Sympl の Vault を操作します。",
       "まず notes_list_documents で documentId を確認し、notes_get_document でタブを確認してください。",
       "本文を編集する前に notes_read_tab を呼び、返された hash を notes_edit_tab の baseHash に渡してください。",
       "各YAML文書は対象名をトップレベルキーにし、4スペースインデントで書いてください。同一タブ内の別対象は --- で区切ります。",
@@ -26,7 +26,7 @@ registerTools(server, vault);
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
-console.error(`[yaml-notes] MCP server ready. vault=${vault.root}`);
+console.error(`[sympl-host] MCP server ready. vault=${vault.root}`);
 
 async function shutdown() {
   try {

@@ -1,5 +1,5 @@
 ---
-name: writing-yaml-notes
+name: writing-sympl-notes
 description: Use when writing, restructuring, or reviewing notes kept as YAML (Sympl or any YAML-based note file), whatever the subject; triggers include 「YAMLノートに書いて」「この形に整えて」「単元ごとにまとめる」「同じ話題を統合」「4スペースインデント」「---で区切る」.
 ---
 

@@ -50,7 +50,7 @@ test("MCP server exposes tools and edits a note", { timeout: 30000 }, async (t) 
   const vault = await fs.mkdtemp(path.join(os.tmpdir(), "yaml-mcp-test-"));
   const child = spawn(process.execPath, [SERVER], {
     cwd: path.resolve(HERE, ".."),
-    env: { ...process.env, YAML_NOTES_VAULT: vault },
+    env: { ...process.env, SYMPL_VAULT: vault },
     stdio: ["pipe", "pipe", "pipe"],
   });
   t.after(async () => {
@@ -64,7 +64,7 @@ test("MCP server exposes tools and edits a note", { timeout: 30000 }, async (t) 
     capabilities: {},
     clientInfo: { name: "test", version: "0" },
   });
-  assert.equal(init.result.serverInfo.name, "yaml-notes");
+  assert.equal(init.result.serverInfo.name, "sympl");
   child.stdin.write(
     `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`
   );

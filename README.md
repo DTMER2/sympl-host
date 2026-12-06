@@ -1,4 +1,4 @@
-# sympl-mcp
+# sympl-host
 
 [Sympl](#sympl) のノートを PC のフォルダ（Vault）に YAML ファイルとして保存し、Claude Code・opencode・Claude Desktop などの AI から MCP で読み書きできるようにします。
 
@@ -21,8 +21,8 @@ Sympl は、YAML でノートを書く Chrome 拡張です。Chrome ウェブス
 2. ターミナルで次を実行する
 
    ```bash
-   git clone https://github.com/lactam6/sympl-mcp.git ~/sympl-mcp
-   cd ~/sympl-mcp
+   git clone https://github.com/lactam6/sympl-host.git ~/sympl-host
+   cd ~/sympl-host
    npm --prefix mcp install
    ./scripts/install-native-host.sh --extension-id <控えた ID>
    ```
@@ -30,18 +30,18 @@ Sympl は、YAML でノートを書く Chrome 拡張です。Chrome ウェブス
 3. `chrome://extensions` で Sympl をいったんオフにしてオンに戻す（または Chrome を再起動する）
 4. Sympl を開き、左下が「Vault 同期」になれば完了
 
-ノートは `~/Documents/YAML Notes/` に保存されます。場所を変えるときは、手順 2 の最後のコマンドに `--vault "/保存したい/フォルダ"` を付けます。Vault が空なら、それまでブラウザの中に書いたノートが最初につないだときに Vault へ移ります。
+ノートは `~/Documents/Sympl/` に保存されます。場所を変えるときは、手順 2 の最後のコマンドに `--vault "/保存したい/フォルダ"` を付けます。Vault が空なら、それまでブラウザの中に書いたノートが最初につないだときに Vault へ移ります。
 
 clone したフォルダは消さないでください。Chrome はこのフォルダの中のプログラムを呼び出して Vault を読み書きします。更新するときは `git pull` と `npm --prefix mcp install` を実行します。
 
 ## 2. AI に MCP サーバーを登録する
 
-`~/sympl-mcp` 以外に clone した場合は、パスを読み替えてください。
+`~/sympl-host` 以外に clone した場合は、パスを読み替えてください。
 
 Claude Code:
 
 ```bash
-claude mcp add sympl -- node ~/sympl-mcp/mcp/server.js
+claude mcp add sympl -- node ~/sympl-host/mcp/server.js
 ```
 
 opencode（`opencode.json`）:
@@ -51,7 +51,7 @@ opencode（`opencode.json`）:
   "mcp": {
     "sympl": {
       "type": "local",
-      "command": ["node", "/Users/<あなた>/sympl-mcp/mcp/server.js"],
+      "command": ["node", "/Users/<あなた>/sympl-host/mcp/server.js"],
       "enabled": true
     }
   }
@@ -65,7 +65,7 @@ Claude Desktop（`claude_desktop_config.json`）:
   "mcpServers": {
     "sympl": {
       "command": "node",
-      "args": ["/Users/<あなた>/sympl-mcp/mcp/server.js"]
+      "args": ["/Users/<あなた>/sympl-host/mcp/server.js"]
     }
   }
 }

@@ -2,12 +2,12 @@
 
 ## 前提
 
-- sympl-mcp の `mcp/server.js` が MCP サーバーとして動くこと
+- sympl-host の `mcp/server.js` が MCP サーバーとして動くこと
 - 初回は `npm --prefix <mcp のディレクトリ> install`
 - 以下の `$SKILL` は、このスキルのディレクトリ（`SKILL.md` がある場所）
-- スクリプトは MCP サーバーを、今いる場所とスクリプトの場所から上へたどって探す。見つからなければ `--mcp <path/to/mcp/server.js>` か `YAML_NOTES_MCP` で指定する
+- スクリプトは MCP サーバーを、今いる場所とスクリプトの場所から上へたどって探す。見つからなければ `--mcp <path/to/mcp/server.js>` か `SYMPL_MCP` で指定する
 - Markdown への変換には `pandoc` を使う（なくても docx / txt は取得できる）
-- 本文の書き方は `writing-yaml-notes` に従う
+- 本文の書き方は `writing-sympl-notes` に従う
 
 ## 1. 元資料を書き出す（Google ドキュメントの場合）
 
@@ -42,9 +42,9 @@ grep -nE '^(#|##|###)|^[0-9]+\.|^・' work/source/doc.txt | head -100
 
 ## 3. タブYAMLを書く
 
-本文の形は `writing-yaml-notes` に従う。取り込み側で決めるのは、どの資料をどのタブに入れるかだけ。
+本文の形は `writing-sympl-notes` に従う。取り込み側で決めるのは、どの資料をどのタブに入れるかだけ。
 
-1行で済む対象は `対象: 説明` でよい。例は `writing-yaml-notes` の `references/format-examples.md`。
+1行で済む対象は `対象: 説明` でよい。例は `writing-sympl-notes` の `references/format-examples.md`。
 
 ## 4. manifest.json を作る
 
@@ -106,7 +106,7 @@ Vault を明示する場合:
 
 ```bash
 node "$SKILL"/scripts/import-manifest.mjs \
-  ./work/manifest.json --vault "/path/to/YAML Notes"
+  ./work/manifest.json --vault "/path/to/Sympl"
 ```
 
 ## 8. MCP を直接使う場合

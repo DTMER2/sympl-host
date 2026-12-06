@@ -26,4 +26,4 @@ jobs:
       - run: npm ci --prefix mcp
       - run: npm test --prefix mcp
       - name: Skill scripts parse
-        run: node --check skills/importing-notes-into-yaml-notes/scripts/import-manifest.mjs
+        run: node --check skills/importing-notes-into-sympl/scripts/import-manifest.mjs

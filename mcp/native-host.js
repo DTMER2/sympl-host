@@ -8,7 +8,7 @@ import { Vault } from "./lib/vault.js";
 
 const HOST_VERSION = "0.1.0";
 const MAX_CHUNK_BYTES = 600_000;
-const DEBUG = Boolean(process.env.YAML_NOTES_DEBUG);
+const DEBUG = Boolean(process.env.SYMPL_DEBUG || process.env.YAML_NOTES_DEBUG);
 
 const vault = new Vault();
 let watcher = null;
@@ -20,7 +20,7 @@ let lastSignature = "";
 let pendingNotify = false;
 
 function debug(...args) {
-  if (DEBUG) console.error("[yaml-notes-native]", ...args);
+  if (DEBUG) console.error("[sympl-host]", ...args);
 }
 
 function sendRaw(payload) {
@@ -219,7 +219,7 @@ async function handleMessage(message) {
     switch (op) {
       case "hello":
         respond(id, {
-          host: "yaml-notes-native",
+          host: "sympl-host",
           version: HOST_VERSION,
           root: vault.root,
         });
