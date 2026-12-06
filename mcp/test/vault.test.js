@@ -13,6 +13,85 @@ async function makeVault() {
   return { vault, root, cleanup: () => fs.rm(root, { recursive: true, force: true }) };
 }
 
+test("titles produce readable paths across collisions, reserved names and long Unicode", async (t) => {
+  const { vault, root, cleanup } = await makeVault();
+  t.after(cleanup);
+  const first = (await vault.createDocument({
+    title: "同名", tabs: [{ title: "タブ", content: "first: true\n" }],
+  })).data.document;
+  const second = (await vault.createDocument({
+    title: "同名", tabs: [{ title: "タブ", content: "second: true\n" }],
+  })).data.document;
+  assert.equal(await fs.readFile(path.join(root, "docs", "同名", "タブ.yaml"), "utf8"), "first: true\n");
+  assert.equal(await fs.readFile(path.join(root, "docs", "同名", "タブ_2.yaml"), "utf8"), "second: true\n");
+  assert.equal((await vault.readTab(first.tabs[0].id)).data.content, "first: true\n");
+  assert.equal((await vault.readTab(second.tabs[0].id)).data.content, "second: true\n");
+
+  await vault.updateDocument(first.id, { title: ".." });
+  assert.deepEqual(await fs.readdir(path.join(root, "docs", first.id)), ["タブ.yaml"]);
+  await vault.updateDocument(first.id, { title: "CON.notes" });
+  await fs.access(path.join(root, "docs", "_CON.notes", "タブ.yaml"));
+
+  const long = "資料📝".repeat(35);
+  await vault.updateDocument(first.id, { title: long });
+  const read = (await vault.readTab(first.tabs[0].id)).data;
+  await vault.editTab({ tabId: read.tabId, baseHash: read.hash, mode: "replace", content: "long: true\n", title: long });
+  assert.equal((await vault.readTab(read.tabId)).data.content, "long: true\n");
+  assert.equal((await vault.readTab(second.tabs[0].id)).data.content, "second: true\n");
+});
+
+test("editor rename preserves old ID files and foreign destination files", async (t) => {
+  const { vault, root, cleanup } = await makeVault();
+  t.after(cleanup);
+  const doc = (await vault.createDocument({
+    title: "旧名", tabs: [{ title: "タブ", content: "owned: true\n" }],
+  })).data.document;
+  const tabId = doc.tabs[0].id;
+  const index = await vault.readIndex();
+  const legacyDir = path.join(root, "docs", doc.id);
+  await fs.mkdir(legacyDir);
+  const legacyFile = path.join(legacyDir, `${tabId}.yaml`);
+  await fs.rename(path.join(root, "docs", "旧名", "タブ.yaml"), legacyFile);
+  delete index.fileNames[tabId];
+  await vault.writeIndex(index);
+
+  const otherDir = path.join(root, "docs", "新名");
+  const otherFile = path.join(otherDir, "タブ.yaml");
+  await fs.mkdir(otherDir);
+  await fs.writeFile(otherFile, "foreign: true\n");
+  const { data } = await vault.loadState();
+  data.state.documents[0].title = "新名";
+  await vault.saveState({ state: data.state, baseHashes: data.hashes, baseDocIds: data.baseDocIds });
+  assert.equal(await fs.readFile(otherFile, "utf8"), "foreign: true\n");
+  assert.equal(await fs.readFile(path.join(otherDir, "タブ_2.yaml"), "utf8"), "owned: true\n");
+  assert.equal((await vault.readTab(tabId)).data.content, "owned: true\n");
+  await assert.rejects(fs.access(legacyFile), { code: "ENOENT" });
+});
+
+test("recovers a legacy filename shortened in the index", async (t) => {
+  const { vault, root, cleanup } = await makeVault();
+  t.after(cleanup);
+  const title = "A".repeat(65);
+  const tabTitle = "B".repeat(65);
+  const doc = (await vault.createDocument({
+    title, tabs: [{ title: tabTitle, content: "legacy: true\n" }],
+  })).data.document;
+  const tabId = doc.tabs[0].id;
+  const index = await vault.readIndex();
+  const legacyName = `${title} - ${tabTitle}`;
+  const dir = path.join(root, "docs", title);
+  const newPath = path.join(dir, `${tabTitle}.yaml`);
+  const oldPath = path.join(dir, `${legacyName}.yaml`);
+  await fs.rename(newPath, oldPath);
+  index.fileNames[tabId] = legacyName.slice(0, 80);
+  await vault.writeIndex(index);
+  assert.equal((await vault.readTab(tabId)).data.content, "legacy: true\n");
+  const { data } = await vault.loadState();
+  await vault.saveState({ state: data.state, baseHashes: data.hashes, baseDocIds: data.baseDocIds });
+  assert.equal(await fs.readFile(newPath, "utf8"), "legacy: true\n");
+  await assert.rejects(fs.access(oldPath), { code: "ENOENT" });
+});
+
 test("create, read, edit and search a note", async (t) => {
   const { vault, cleanup } = await makeVault();
   t.after(cleanup);

@@ -171,8 +171,9 @@ test("native messaging host saves, loads and watches the vault", { timeout: 3000
   await sleep(3000);
   assert.deepEqual(events, [], "the host echoed its own save as a change");
 
+  // 保存するとファイル名はタブ名から決まる（docs/<ドキュメント>/<タブ>.yaml）
   await fs.writeFile(
-    path.join(vault, "docs", docId, `${tabId}.yaml`),
+    path.join(vault, "docs", "native", "tab.yaml"),
     "changed: true\n",
     "utf8"
   );
