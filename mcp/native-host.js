@@ -3,7 +3,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 
-import { asNotesError } from "./lib/errors.js";
+import { asNotesError, assert } from "./lib/errors.js";
 import { describeLocation, setLocation } from "./lib/location.js";
 import { Vault } from "./lib/vault.js";
 
@@ -90,7 +90,7 @@ async function collectSignature() {
       const stat = await fsp.stat(dir).catch(() => null);
       if (!stat?.isDirectory()) continue;
       for (const name of await fsp.readdir(dir)) {
-        if (!name.endsWith(".yaml")) continue;
+        if (!/\.(?:yaml|md)$/.test(name)) continue;
         const fileStat = await fsp.stat(path.join(dir, name)).catch(() => null);
         if (fileStat) entries.push([`${docId}/${name}`, fileStat]);
       }
@@ -294,6 +294,22 @@ async function handleMessage(message) {
       case "getLocation":
         respond(id, describeLocation(vault.root));
         return;
+
+      case "getNoteFileExtension":
+      case "setNoteFileExtension": {
+        const current = vault;
+        let extension;
+        if (op === "setNoteFileExtension") {
+          assert(message.root === current.root, "CONFLICT", "同期フォルダが切り替わりました。");
+          suppressUntil = Date.now() + 1200;
+          extension = await current.setNoteFileExtension(message.extension);
+          if (current === vault) await rememberOwnWrite();
+        } else {
+          extension = await current.getNoteFileExtension();
+        }
+        respond(id, { root: current.root, extension });
+        return;
+      }
 
       case "setLocation": {
         const info = await setLocation({

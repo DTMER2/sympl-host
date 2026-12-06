@@ -13,6 +13,89 @@ async function makeVault() {
   return { vault, root, cleanup: () => fs.rm(root, { recursive: true, force: true }) };
 }
 
+test("the optional .md extension migrates legacy notes and is used by subsequent saves", async (t) => {
+  const { vault, root, cleanup } = await makeVault();
+  t.after(cleanup);
+  const doc = (await vault.createDocument({
+    title: "同期", tabs: [{ title: "メモ", content: "note: original\n" }],
+  })).data.document;
+  const tabId = doc.tabs[0].id;
+  const dir = path.join(root, "docs", "同期");
+  const yaml = path.join(dir, "メモ.yaml");
+  const foreign = path.join(dir, "メモ.md");
+  const markdown = path.join(dir, "メモ_2.md");
+  await fs.writeFile(foreign, "existing file\n");
+  const index = await vault.readIndex();
+  delete index.noteFileExtension;
+  await vault.writeIndex(index);
+  assert.equal(await vault.getNoteFileExtension(), "yaml");
+
+  await vault.setNoteFileExtension("md");
+  assert.equal(await fs.readFile(foreign, "utf8"), "existing file\n");
+  assert.equal(await fs.readFile(markdown, "utf8"), "note: original\n");
+  await assert.rejects(fs.access(yaml), { code: "ENOENT" });
+  const reopened = new Vault(root);
+  assert.equal(await reopened.getNoteFileExtension(), "md");
+  const { data } = await reopened.loadState();
+  data.state.documents[0].tabs[0].content = "note: modified\n";
+  await reopened.saveState({ state: data.state, baseHashes: data.hashes, baseDocIds: data.baseDocIds });
+  assert.equal(await fs.readFile(markdown, "utf8"), "note: modified\n");
+  assert.equal((await reopened.readTab(tabId)).data.content, "note: modified\n");
+
+  await reopened.setNoteFileExtension("yaml");
+  assert.equal(await fs.readFile(path.join(dir, "メモ_2.yaml"), "utf8"), "note: modified\n");
+  await assert.rejects(fs.access(markdown), { code: "ENOENT" });
+  assert.equal(await fs.readFile(foreign, "utf8"), "existing file\n");
+});
+
+test("changing extension preserves the basename assigned to each duplicate title", async (t) => {
+  const { vault, root, cleanup } = await makeVault();
+  t.after(cleanup);
+  for (const content of ["id: first\n", "id: second\n"]) {
+    await vault.createDocument({ title: "同名", tabs: [{ title: "メモ", content }] });
+  }
+  const dir = path.join(root, "docs", "同名");
+  await vault.setNoteFileExtension("md");
+  assert.equal(await fs.readFile(path.join(dir, "メモ.md"), "utf8"), "id: first\n");
+  assert.equal(await fs.readFile(path.join(dir, "メモ_2.md"), "utf8"), "id: second\n");
+});
+
+test("an old ID-based path migrates without selecting a foreign Markdown file", async (t) => {
+  const { vault, root, cleanup } = await makeVault();
+  t.after(cleanup);
+  const doc = (await vault.createDocument({
+    title: "同期", tabs: [{ title: "メモ", content: "owned: true\n" }],
+  })).data.document;
+  const tabId = doc.tabs[0].id;
+  const titleDir = path.join(root, "docs", "同期");
+  const legacyDir = path.join(root, "docs", doc.id);
+  await fs.mkdir(legacyDir);
+  await fs.rename(path.join(titleDir, "メモ.yaml"), path.join(legacyDir, `${tabId}.yaml`));
+  const index = await vault.readIndex();
+  delete index.fileNames[tabId];
+  await vault.writeIndex(index);
+  const foreign = path.join(titleDir, `${tabId}.md`);
+  await fs.writeFile(foreign, "foreign: true\n");
+
+  await vault.setNoteFileExtension("md");
+  assert.equal((await vault.readTab(tabId)).data.content, "owned: true\n");
+  assert.equal(await fs.readFile(foreign, "utf8"), "foreign: true\n");
+  assert.equal(await fs.readFile(path.join(titleDir, `${tabId}_2.md`), "utf8"), "owned: true\n");
+});
+
+test("a failed extension migration leaves the original file and index intact", async (t) => {
+  const { vault, root, cleanup } = await makeVault();
+  t.after(cleanup);
+  const doc = (await vault.createDocument({
+    title: "同期", tabs: [{ title: "メモ", content: "keep: true\n" }],
+  })).data.document;
+  vault.writeIndex = async () => { throw new Error("index write failure"); };
+  await assert.rejects(vault.setNoteFileExtension("md"), /index write failure/);
+  assert.equal(await vault.getNoteFileExtension(), "yaml");
+  assert.equal((await vault.readTab(doc.tabs[0].id)).data.content, "keep: true\n");
+  assert.deepEqual(await fs.readdir(path.join(root, "docs", "同期")), ["メモ.yaml"]);
+});
+
 test("titles produce readable paths across collisions, reserved names and long Unicode", async (t) => {
   const { vault, root, cleanup } = await makeVault();
   t.after(cleanup);

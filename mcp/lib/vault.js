@@ -24,6 +24,7 @@ const IMAGE_EXTENSIONS = {
 const LOCK_TIMEOUT_MS = 5000;
 const LOCK_STALE_MS = 30000;
 const LOCK_RETRY_MS = 30;
+const DEFAULT_NOTE_FILE_EXTENSION = "yaml";
 
 export function now() {
   return Date.now();
@@ -200,6 +201,7 @@ function emptyIndex() {
     documents: [],
     ui: { activeDocumentId: null },
     fileNames: {},
+    noteFileExtension: DEFAULT_NOTE_FILE_EXTENSION,
   };
 }
 
@@ -256,10 +258,11 @@ function normalizeIndex(raw) {
     documents,
     ui: { activeDocumentId },
     fileNames: normalizeFileNames(raw?.fileNames),
+    noteFileExtension: raw.noteFileExtension === "md" ? "md" : DEFAULT_NOTE_FILE_EXTENSION,
   };
 }
 
-// タブ ID → 実ファイル名（「.yaml」なし）。タイトルは持たない：リネームは
+// タブ ID → 拡張子を除いた実ファイル名。タイトルは持たない：リネームは
 // すべて ID で記録する（タイトルを変えると次回の書き込みで作り直す）。
 function normalizeFileNames(value) {
   const names = Object.create(null);
@@ -412,11 +415,12 @@ export class Vault {
   }
 
   // タブのファイル。docDir と同じ規則でフォルダを決めてから fileNames を引く。
-  tabPath(doc, tab, fileNames) {
+  tabPath(doc, tab, fileNames, extension = DEFAULT_NOTE_FILE_EXTENSION) {
     assert(isSafeId(tab.id), "INVALID_ARGUMENT", `不正なタブ ID: ${tab.id}`);
     const dirName = this.#docDirName(doc, fileNames);
     const name = fileNames[tab.id] ?? tabFileName(tab);
-    return path.join(this.docsDir, dirName, `${name}.yaml`);
+    const suffix = extension === "md" ? "md" : DEFAULT_NOTE_FILE_EXTENSION;
+    return path.join(this.docsDir, dirName, `${name}.${suffix}`);
   }
 
   // index.fileNames を見ながら、このドキュメントのフォルダ名を決める。
@@ -465,6 +469,24 @@ export class Vault {
     await atomicWrite(this.indexPath, `${JSON.stringify(index, null, 2)}\n`);
   }
 
+  async getNoteFileExtension() {
+    const index = await this.readIndex();
+    return index.noteFileExtension;
+  }
+
+  async setNoteFileExtension(extension) {
+    assert(extension === "yaml" || extension === "md", "INVALID_ARGUMENT", "同期ファイルの保存形式が不正です");
+    return this.withLock(async () => {
+      const index = await this.readIndex();
+      if (extension === index.noteFileExtension) return extension;
+      const current = await this.#loadCurrentTabs(index);
+      assert([...current.values()].every(({ exists }) => exists),
+        "CONFLICT", "同期フォルダで一部のノートが見つかりません。同期を確認してから再試行してください。");
+      await this.#publishNames({ ...index, noteFileExtension: extension }, index.documents, current);
+      return extension;
+    });
+  }
+
   async #findTabFile(index, doc, tab) {
     const recorded = index.fileNames[tab.id];
     const dir = this.#docDirName(doc, index.fileNames);
@@ -480,7 +502,7 @@ export class Vault {
     if (isRecordedName(legacyTitle)) dirs.add(legacyTitle);
     for (const name of names) {
       for (const directory of dirs) {
-        const file = path.join(this.docsDir, directory, `${name}.yaml`);
+        const file = path.join(this.docsDir, directory, `${name}.${index.noteFileExtension}`);
         const content = await readIfExists(file);
         if (content !== null) return { file, content };
       }
@@ -493,7 +515,7 @@ export class Vault {
       if (!entry.isDirectory() || !entry.name.startsWith(`${legacyTitle} `)) continue;
       if (!/^\d+$/.test(entry.name.slice(legacyTitle.length + 1))) continue;
       for (const name of names) {
-        const file = path.join(this.docsDir, entry.name, `${name}.yaml`);
+        const file = path.join(this.docsDir, entry.name, `${name}.${index.noteFileExtension}`);
         const content = await readIfExists(file);
         if (content !== null) matches.push({ file, content });
       }
@@ -502,19 +524,22 @@ export class Vault {
     return matches[0] ?? null;
   }
 
-  async #writeNamedTab(doc, tab, content, previous = null) {
+  async #writeNamedTab(doc, tab, content, { previous, extension, preferredPath, reservedNames }) {
     const dir = this.docDir(doc.id, doc.title);
-    const base = tabFileName(tab);
+    const base = preferredPath ? path.parse(preferredPath).name : tabFileName(tab);
     await fs.mkdir(dir, { recursive: true });
     const occupied = new Set((await fs.readdir(dir)).map(filenameKey));
     for (let index = 1; ; index += 1) {
       const suffix = index === 1 ? "" : `_${index}`;
-      const name = `${limitNameBytes(base, MAX_NAME_BYTES - suffix.length)}${suffix}`;
-      const file = path.join(dir, `${name}.yaml`);
+      const name = preferredPath && index === 1
+        ? base
+        : `${limitNameBytes(base, MAX_NAME_BYTES - suffix.length)}${suffix}`;
+      const file = path.join(dir, `${name}.${extension}`);
       if (previous?.file === file) {
         return { name, file, created: false };
       }
       if (occupied.has(filenameKey(path.basename(file)))) continue;
+      if (index > 1 && reservedNames.has(filenameKey(file))) continue;
       const handle = await fs.open(file, "wx").catch((error) => {
         if (error.code !== "EEXIST") throw error;
         return null;
@@ -533,6 +558,18 @@ export class Vault {
   }
 
   async #publishNames(index, documents, current, writes = new Map(), changedDocId = null) {
+    const extension = index.noteFileExtension;
+    const preferredPaths = new Map();
+    for (const doc of documents) {
+      const dir = this.docDir(doc.id, doc.title);
+      for (const tab of doc.tabs) {
+        const file = current.get(tab.id)?.file;
+        if (!file || path.extname(file) === `.${extension}`) continue;
+        const { name } = path.parse(file);
+        preferredPaths.set(tab.id, path.join(dir, `${name}.${extension}`));
+      }
+    }
+    const reservedNames = new Set(Array.from(preferredPaths.values(), filenameKey));
     const names = Object.create(null);
     const created = [];
     const replaced = [];
@@ -549,7 +586,7 @@ export class Vault {
           if (!previous?.exists && !write) continue;
           const content = write?.content ?? previous.content;
           const { name, file, created: isNew } = await this.#writeNamedTab(
-            doc, tab, content, previous
+            doc, tab, content, { previous, extension, preferredPath: preferredPaths.get(tab.id), reservedNames }
           );
           names[tab.id] = name;
           if (isNew) created.push({ file, content });

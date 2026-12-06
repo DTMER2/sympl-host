@@ -168,12 +168,18 @@ test("native messaging host saves, loads and watches the vault", { timeout: 3000
     baseDocIds: [docId],
   });
   assert.equal(resaved.ok, true);
+  assert.equal((await call("getNoteFileExtension")).data.extension, "yaml");
+  const stale = await call("setNoteFileExtension", { root: "", extension: "md" });
+  assert.equal(stale.error.code, "CONFLICT");
+  const extension = await call("setNoteFileExtension", { root: hello.data.root, extension: "md" });
+  assert.equal(extension.ok, true);
+  assert.equal(extension.data.extension, "md");
   await sleep(3000);
   assert.deepEqual(events, [], "the host echoed its own save as a change");
 
-  // 保存するとファイル名はタブ名から決まる（docs/<ドキュメント>/<タブ>.yaml）
+  // .md へ変更したファイルも、外部編集を監視する。
   await fs.writeFile(
-    path.join(vault, "docs", "native", "tab.yaml"),
+    path.join(vault, "docs", "native", "tab.md"),
     "changed: true\n",
     "utf8"
   );
