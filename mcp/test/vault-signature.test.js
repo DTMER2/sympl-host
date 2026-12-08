@@ -33,7 +33,8 @@ test("own writes become known, while a change from another device during the sav
     baseHashes: loaded.data.hashes,
     baseDocIds: loaded.data.baseDocIds,
   });
-  assert.deepEqual([...written].sort(), ["A/tab.yaml", "index"]);
+  // 本文だけの保存では index.json の構造が変わらないので書かない
+  assert.deepEqual([...written].sort(), ["A/tab.yaml"]);
 
   const current = await collectEntries(vault);
   const next = acknowledge(known, current, written);

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { Vault, hashContent } from "../lib/vault.js";
+import { Vault, conflictCopyId, hashContent } from "../lib/vault.js";
 
 async function makeVault() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "sympl-test-"));
@@ -813,4 +813,156 @@ test("an emptied tab file is restored from the trash only without overwrite hist
   assert.deepEqual(saved.data.conflicts, []);
   assert.equal((await vault.readTab(restoreTab.id)).data.content, "a: 1\n");
   assert.equal((await vault.readTab(clearedTab.id)).data.content, "");
+});
+
+
+/* ---------- index.json の書き込みを減らす・iCloud の競合 ---------- */
+
+test("a body-only save leaves index.json alone and the file time becomes updatedAt", async (t) => {
+  const { vault, root, cleanup } = await makeVault();
+  t.after(cleanup);
+  await vault.createDocument({ title: "A", tabs: [{ title: "メモ", content: "a: 1\n" }, { title: "別", content: "b: 1\n" }] });
+  const before = await fs.readFile(vault.indexPath, "utf8");
+  const { data } = await vault.loadState();
+  const doc = data.state.documents[0];
+  doc.tabs[0].content = "a: 2\n";
+  doc.tabs[0].updatedAt = doc.updatedAt = Date.now() + 5000;
+  data.state.activeDocumentId = doc.id;
+  doc.activeTabId = doc.tabs[1].id; // 開いているタブの切り替えも構造ではない
+  await vault.saveState({ state: data.state, baseHashes: data.hashes, baseDocIds: data.baseDocIds });
+
+  assert.equal(await fs.readFile(vault.indexPath, "utf8"), before);
+  assert.equal(await fs.readFile(path.join(root, "docs", "A", "メモ.yaml"), "utf8"), "a: 2\n");
+  const future = new Date(Date.now() + 60_000);
+  await fs.utimes(path.join(root, "docs", "A", "メモ.yaml"), future, future);
+  const reloaded = (await vault.loadState()).data.state.documents[0];
+  assert.equal(reloaded.tabs[0].updatedAt, future.getTime());
+  assert.equal(reloaded.updatedAt, future.getTime());
+  assert.equal((await vault.listDocuments()).data.documents[0].updatedAt, future.getTime());
+});
+
+test("a structural change such as a tab rename still writes index.json", async (t) => {
+  const { vault, cleanup } = await makeVault();
+  t.after(cleanup);
+  await vault.createDocument({ title: "A", tabs: [{ title: "メモ", content: "a: 1\n" }] });
+  const { data } = await vault.loadState();
+  data.state.documents[0].tabs[0].title = "改名";
+  await vault.saveState({ state: data.state, baseHashes: data.hashes, baseDocIds: data.baseDocIds });
+  assert.equal((await vault.readIndex()).documents[0].tabs[0].title, "改名");
+});
+
+function fakeConflicts() {
+  const fake = { versions: {}, resolved: {} };
+  fake.list = async (files) => Object.fromEntries(
+    files.filter((file) => fake.versions[file]?.length).map((file) => [file, fake.versions[file]])
+  );
+  fake.resolve = async (ids) => {
+    for (const [file, list] of Object.entries(ids)) {
+      fake.resolved[file] = [...(fake.resolved[file] ?? []), ...list];
+      fake.versions[file] = (fake.versions[file] ?? []).filter((version) => !list.includes(version.id));
+    }
+  };
+  return fake;
+}
+
+test("tabs and documents only in an iCloud conflict version of index.json come back", async (t) => {
+  const { root, cleanup } = await makeVault();
+  t.after(cleanup);
+  const conflicts = fakeConflicts();
+  const vault = new Vault(root, { cloudConflicts: conflicts, conflictScanIntervalMs: 0 });
+  const doc = (await vault.createDocument({ title: "A", tabs: [{ title: "メモ", content: "a: 1\n" }] })).data.document;
+  const winner = await vault.readIndex();
+
+  // 負けた版: A にタブ「別」、新しいドキュメント B、削除済みのタブ「消した」
+  const lost = structuredClone(winner);
+  lost.documents[0].tabs.push({ id: "tab-lost", title: "別", createdAt: 1, updatedAt: 1 });
+  lost.documents[0].tabs.push({ id: "tab-deleted", title: "消した", createdAt: 1, updatedAt: 1 });
+  lost.fileNames["tab-lost"] = "別";
+  lost.fileNames["tab-deleted"] = "消した";
+  lost.documents.push({ id: "doc-lost", title: "B", activeTabId: "tab-b", createdAt: 1, updatedAt: 1,
+    tabs: [{ id: "tab-b", title: "B1", createdAt: 1, updatedAt: 1 }] });
+  lost.fileNames["tab-b"] = "B1";
+  await fs.writeFile(path.join(root, "docs", "A", "別.yaml"), "lost: 1\n");
+  await fs.writeFile(path.join(root, "docs", "A", "消した.yaml"), "deleted: 1\n");
+  await fs.mkdir(path.join(root, "docs", "B"), { recursive: true });
+  await fs.writeFile(path.join(root, "docs", "B", "B1.yaml"), "b: 1\n");
+  await fs.writeFile(path.join(root, ".trash", "2026-12-08T00-00-00-000Z-tab-tab-deleted.yaml"), "deleted: 1\n");
+  conflicts.versions[vault.indexPath] = [{ id: "v1", content: JSON.stringify(lost), savedBy: "iPhone" }];
+
+  const { data } = await vault.loadState();
+  assert.deepEqual(data.state.documents.map((entry) => entry.id), [doc.id, "doc-lost"]);
+  assert.deepEqual(data.state.documents[0].tabs.map((tab) => tab.content), ["a: 1\n", "lost: 1\n"]);
+  assert.equal(data.state.documents[1].tabs[0].content, "b: 1\n");
+  assert.deepEqual(conflicts.resolved[vault.indexPath], ["v1"]);
+});
+
+test("a different body in an iCloud conflict version of a tab file becomes a conflict copy once", async (t) => {
+  const { root, cleanup } = await makeVault();
+  t.after(cleanup);
+  const conflicts = fakeConflicts();
+  const vault = new Vault(root, { cloudConflicts: conflicts, conflictScanIntervalMs: 0 });
+  const doc = (await vault.createDocument({ title: "A", tabs: [{ title: "メモ", content: "mine: 1\n" }] })).data.document;
+  const file = path.join(root, "docs", "A", "メモ.yaml");
+  conflicts.versions[file] = [
+    { id: "same", content: "mine: 1\n" },
+    { id: "theirs", content: "theirs: 1\n" },
+  ];
+
+  const tabs = (await vault.loadState()).data.state.documents[0].tabs;
+  assert.deepEqual(tabs.map((tab) => [tab.title, tab.content]), [
+    ["メモ", "mine: 1\n"],
+    ["メモ（競合コピー）", "theirs: 1\n"],
+  ]);
+  assert.equal(tabs[1].id, conflictCopyId(doc.tabs[0].id, "theirs: 1\n"));
+  assert.deepEqual(conflicts.resolved[file], ["same", "theirs"]);
+
+  // 同じ競合がもう一度届いても（別の端末がまだ解決していない）、コピーは増えない
+  conflicts.versions[file] = [{ id: "again", content: "theirs: 1\n" }];
+  assert.equal((await vault.loadState()).data.state.documents[0].tabs.length, 2);
+});
+
+test("an index conflict version waits while one of its new tabs has no file yet", async (t) => {
+  const { root, cleanup } = await makeVault();
+  t.after(cleanup);
+  const conflicts = fakeConflicts();
+  const vault = new Vault(root, { cloudConflicts: conflicts, conflictScanIntervalMs: 0 });
+  await vault.createDocument({ title: "A", tabs: [{ title: "メモ", content: "a: 1\n" }] });
+  const lost = await vault.readIndex();
+  lost.documents[0].tabs.push({ id: "tab-late", title: "遅れて", createdAt: 1, updatedAt: 1 });
+  lost.fileNames["tab-late"] = "遅れて";
+  conflicts.versions[vault.indexPath] = [{ id: "v1", content: JSON.stringify(lost) }];
+
+  assert.equal((await vault.loadState()).data.state.documents[0].tabs.length, 1);
+  assert.equal(conflicts.resolved[vault.indexPath], undefined, "kept for the next scan");
+
+  await fs.writeFile(path.join(root, "docs", "A", "遅れて.yaml"), "late: 1\n");
+  const tabs = (await vault.loadState()).data.state.documents[0].tabs;
+  assert.deepEqual(tabs.map((tab) => tab.content), ["a: 1\n", "late: 1\n"]);
+  assert.deepEqual(conflicts.resolved[vault.indexPath], ["v1"]);
+});
+
+test("a deleted conflict copy is not made again from the same conflict version", async (t) => {
+  const { root, cleanup } = await makeVault();
+  t.after(cleanup);
+  const conflicts = fakeConflicts();
+  const vault = new Vault(root, { cloudConflicts: conflicts, conflictScanIntervalMs: 0 });
+  const doc = (await vault.createDocument({ title: "A", tabs: [{ title: "メモ", content: "mine: 1\n" }] })).data.document;
+  const copyId = conflictCopyId(doc.tabs[0].id, "theirs: 1\n");
+  await fs.writeFile(path.join(root, ".trash", `2026-12-08T00-00-00-000Z-tab-${copyId}.yaml`), "theirs: 1\n");
+  const file = path.join(root, "docs", "A", "メモ.yaml");
+  conflicts.versions[file] = [{ id: "theirs", content: "theirs: 1\n" }];
+
+  assert.equal((await vault.loadState()).data.state.documents[0].tabs.length, 1);
+  assert.deepEqual(conflicts.resolved[file], ["theirs"]);
+});
+
+test("conflict scans are spaced out while the lock is held", async (t) => {
+  const { root, cleanup } = await makeVault();
+  t.after(cleanup);
+  let scans = 0;
+  const vault = new Vault(root, { cloudConflicts: { list: async () => { scans += 1; return {}; }, resolve: async () => {} } });
+  await vault.createDocument({ title: "A", tabs: [{ title: "メモ", content: "a: 1\n" }] });
+  await vault.loadState();
+  await vault.loadState();
+  assert.equal(scans, 1);
 });

@@ -212,7 +212,11 @@ async function handleMessage(message) {
         return;
 
       case "load": {
+        // 読み込みでも iCloud の競合を取り込んで書くことがある。その内容は応答に
+        // 含まれるので、外部の変更として知らせ直さない
+        suppressUntil = Date.now() + 1200;
         const result = await vault.loadState();
+        await rememberOwnWrite();
         respond(id, result.data);
         return;
       }
