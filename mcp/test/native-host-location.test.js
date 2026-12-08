@@ -6,11 +6,13 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { launch } from "./target.js";
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const HOST = path.resolve(HERE, "..", "native-host.js");
+const [HOST_COMMAND, HOST_ARGS] = launch("native-host");
 
 function startHost(t, env) {
-  const child = spawn(process.execPath, [HOST], {
+  const child = spawn(HOST_COMMAND, HOST_ARGS, {
     cwd: path.resolve(HERE, ".."),
     env,
     stdio: ["pipe", "pipe", "pipe"],
