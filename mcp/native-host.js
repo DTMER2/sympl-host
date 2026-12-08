@@ -1,24 +1,36 @@
 #!/usr/bin/env node
 import fs from "node:fs";
-import fsp from "node:fs/promises";
-import path from "node:path";
 
 import { asNotesError, assert } from "./lib/errors.js";
 import { describeLocation, setLocation } from "./lib/location.js";
 import { Vault } from "./lib/vault.js";
+import { acknowledge, collectEntries, entryKey, sameEntries } from "./lib/vault-signature.js";
 
 const HOST_VERSION = "0.1.0";
 const MAX_CHUNK_BYTES = 600_000;
 const DEBUG = Boolean(process.env.SYMPL_DEBUG || process.env.YAML_NOTES_DEBUG);
 
+// 自分（この host）が書いた・消したファイル。rememberOwnWrite で既知にする
+const ownWrites = new Set();
+
+function openVault(root) {
+  const opened = new Vault(root, {
+    onWrite(file) {
+      const key = entryKey(opened, file);
+      if (key) ownWrites.add(key);
+    },
+  });
+  return opened;
+}
+
 // 保存先の切り替え（setLocation）で入れ替える
-let vault = new Vault();
+let vault = openVault();
 let watcher = null;
 let indexWatcher = null;
 let pollTimer = null;
 let watchTimer = null;
 let suppressUntil = 0;
-let lastSignature = "";
+let knownEntries = new Map();
 let pendingNotify = false;
 
 function debug(...args) {
@@ -69,43 +81,15 @@ function respond(id, data) {
   send({ id, ok: true, data });
 }
 
-function signatureOfEntries(entries) {
-  return entries
-    .map(([file, stat]) => `${file}:${stat.mtimeMs}:${stat.size}`)
-    .sort()
-    .join("|");
-}
-
-async function collectSignature() {
-  const entries = [];
-  try {
-    const indexStat = await fsp.stat(vault.indexPath);
-    entries.push(["index", indexStat]);
-  } catch {
-    // Vault がまだない
-  }
-  try {
-    for (const docId of await fsp.readdir(vault.docsDir)) {
-      const dir = path.join(vault.docsDir, docId);
-      const stat = await fsp.stat(dir).catch(() => null);
-      if (!stat?.isDirectory()) continue;
-      for (const name of await fsp.readdir(dir)) {
-        if (!/\.(?:yaml|md)$/.test(name)) continue;
-        const fileStat = await fsp.stat(path.join(dir, name)).catch(() => null);
-        if (fileStat) entries.push([`${docId}/${name}`, fileStat]);
-      }
-    }
-  } catch {
-    // まだない
-  }
-  return signatureOfEntries(entries);
-}
-
-// 自分で書いた直後の状態を「既知」にしておく。そうしないと抑止が明けたあと、
-// 自分の保存を外部の変更としてエディタへ送り返し、編集中の内容を読み込み直させてしまう
+// 自分で書いたファイルを「既知」にしておく。そうしないと抑止が明けたあと、
+// 自分の保存を外部の変更としてエディタへ送り返し、編集中の内容を読み込み直させてしまう。
+// 既知にするのは自分で書いたファイルだけ。保存のあいだに届いた別の端末
+// （iCloud の iOS など）や MCP の変更は残し、抑止が明けたら知らせる
 async function rememberOwnWrite() {
+  const keys = [...ownWrites];
+  ownWrites.clear();
   if (!watcher && !pollTimer) return;
-  lastSignature = await collectSignature();
+  knownEntries = acknowledge(knownEntries, await collectEntries(vault), keys);
 }
 
 function notifyChanged() {
@@ -116,17 +100,17 @@ function notifyChanged() {
   // 捨てないように、抑止が終わってからもう一度確認する。
   const delay = Math.max(0, suppressUntil - Date.now()) + 250;
   watchTimer = setTimeout(() => {
-    void collectSignature().then((signature) => {
+    void collectEntries(vault).then((entries) => {
       if (Date.now() < suppressUntil) {
         notifyChanged();
         return;
       }
       if (!pendingNotify) return;
-      if (signature === lastSignature) {
+      if (sameEntries(entries, knownEntries)) {
         pendingNotify = false;
         return;
       }
-      lastSignature = signature;
+      knownEntries = entries;
       pendingNotify = false;
       send({ event: "changed", at: Date.now() });
     });
@@ -135,12 +119,12 @@ function notifyChanged() {
 
 async function startPolling() {
   if (pollTimer) return;
-  lastSignature = await collectSignature();
+  knownEntries = await collectEntries(vault);
   pollTimer = setInterval(() => {
-    void collectSignature().then((signature) => {
-      if (signature === lastSignature) return;
+    void collectEntries(vault).then((entries) => {
+      if (sameEntries(entries, knownEntries)) return;
       if (Date.now() < suppressUntil) return;
-      lastSignature = signature;
+      knownEntries = entries;
       send({ event: "changed", at: Date.now() });
     });
   }, 1500);
@@ -159,7 +143,7 @@ async function startWatching() {
     return;
   }
 
-  lastSignature = await collectSignature();
+  knownEntries = await collectEntries(vault);
 
   try {
     watcher = fs.watch(
@@ -322,7 +306,7 @@ async function handleMessage(message) {
           // 古い保存先の変更通知を止めて、新しい保存先を見張り直す
           const watching = Boolean(watcher || pollTimer);
           stopWatching();
-          vault = new Vault(info.root);
+          vault = openVault(info.root);
           if (watching) await startWatching();
         }
         respond(id, info);
@@ -338,6 +322,8 @@ async function handleMessage(message) {
     }
   } catch (error) {
     debug("error", op, error);
+    // 失敗した保存の書き込みと巻き戻しも自分のもの。次の成功まで残さない
+    if (ownWrites.size > 0) await rememberOwnWrite().catch(() => {});
     sendError(id, error);
   }
 }

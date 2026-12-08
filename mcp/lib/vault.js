@@ -385,6 +385,17 @@ export class Vault {
     this.historyLimit = Number.isInteger(options.historyLimit)
       ? options.historyLimit
       : 20;
+    // index.json とノートのファイルを書いた・消したときに、そのパスで呼ぶ。
+    // native host が自分の書き込みと外部の変更を見分けるのに使う
+    this.onWrite = typeof options.onWrite === "function" ? options.onWrite : null;
+  }
+
+  #wrote(file) {
+    try {
+      this.onWrite?.(file);
+    } catch {
+      // 通知の失敗で保存を失敗させない
+    }
   }
 
   get indexPath() {
@@ -447,6 +458,7 @@ export class Vault {
         `${JSON.stringify(emptyIndex(), null, 2)}\n`,
         { encoding: "utf8", flag: "wx" }
       );
+      this.#wrote(this.indexPath);
     } catch (error) {
       if (error?.code !== "EEXIST") throw error;
     }
@@ -470,6 +482,7 @@ export class Vault {
 
   async writeIndex(index) {
     await atomicWrite(this.indexPath, `${JSON.stringify(index, null, 2)}\n`);
+    this.#wrote(this.indexPath);
   }
 
   async getNoteFileExtension() {
@@ -560,6 +573,7 @@ export class Vault {
       try {
         await handle.writeFile(content, "utf8");
         await handle.close();
+        this.#wrote(file);
         return { name, file, created: true };
       } catch (error) {
         await handle.close().catch(() => {});
@@ -610,6 +624,7 @@ export class Vault {
           else if (write && content !== previous.content) {
             await this.#assertFileUnchanged(previous);
             await atomicWrite(file, content);
+            this.#wrote(file);
             edited.push({ file, content, before: previous.content });
           }
           if (previous?.exists && previous.file !== file) replaced.push(previous);
@@ -620,7 +635,9 @@ export class Vault {
     } catch (error) {
       await Promise.allSettled(created.map((entry) => this.#removePreviousFile(entry)));
       await Promise.allSettled(edited.map(async ({ file, content, before }) => {
-        if (await readIfExists(file) === content) await atomicWrite(file, before);
+        if (await readIfExists(file) !== content) return;
+        await atomicWrite(file, before);
+        this.#wrote(file);
       }));
       throw error;
     }
@@ -640,6 +657,7 @@ export class Vault {
     // 公開後に、移動元に後続の外部編集がない場合だけ旧パスを片付ける。
     if (!previous?.file || await readIfExists(previous.file).catch(() => null) !== previous.content) return;
     await fs.unlink(previous.file).catch(() => {});
+    this.#wrote(previous.file);
     await fs.rmdir(path.dirname(previous.file)).catch(() => {});
   }
 
