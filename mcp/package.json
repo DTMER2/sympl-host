@@ -1,6 +1,6 @@
 {
   "name": "sympl-host",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "MCP server and Chrome native messaging host for Sympl, a YAML notes extension",
@@ -15,5 +15,8 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "js-yaml": "^4.1.0",
     "zod": "^4.6.7"
+  },
+  "bin": {
+    "sympl-host": "cli.js"
   }
 }

@@ -7,8 +7,10 @@ import readline from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { launch } from "./target.js";
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const SERVER = path.resolve(HERE, "..", "server.js");
+const [SERVER_COMMAND, SERVER_ARGS] = launch("serve");
 
 function createClient(child) {
   const rl = readline.createInterface({ input: child.stdout });
@@ -48,7 +50,7 @@ function createClient(child) {
 
 test("MCP server exposes tools and edits a note", { timeout: 30000 }, async (t) => {
   const vault = await fs.mkdtemp(path.join(os.tmpdir(), "yaml-mcp-test-"));
-  const child = spawn(process.execPath, [SERVER], {
+  const child = spawn(SERVER_COMMAND, SERVER_ARGS, {
     cwd: path.resolve(HERE, ".."),
     env: { ...process.env, SYMPL_VAULT: vault },
     stdio: ["pipe", "pipe", "pipe"],

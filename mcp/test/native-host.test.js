@@ -6,8 +6,10 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { launch } from "./target.js";
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const HOST = path.resolve(HERE, "..", "native-host.js");
+const [HOST_COMMAND, HOST_ARGS] = launch("native-host");
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -15,7 +17,7 @@ function sleep(ms) {
 
 test("native messaging host saves, loads and watches the vault", { timeout: 30000 }, async (t) => {
   const vault = await fs.mkdtemp(path.join(os.tmpdir(), "yaml-native-test-"));
-  const child = spawn(process.execPath, [HOST], {
+  const child = spawn(HOST_COMMAND, HOST_ARGS, {
     cwd: path.resolve(HERE, ".."),
     env: { ...process.env, SYMPL_VAULT: vault },
     stdio: ["pipe", "pipe", "pipe"],
