@@ -25,6 +25,7 @@ const LOCK_TIMEOUT_MS = 5000;
 const LOCK_STALE_MS = 30000;
 const LOCK_RETRY_MS = 30;
 const DEFAULT_NOTE_FILE_EXTENSION = "yaml";
+const NOTE_FILE_EXTENSIONS = ["yaml", "md"];
 
 export function now() {
   return Date.now();
@@ -33,6 +34,8 @@ export function now() {
 export function hashContent(content) {
   return `sha256:${createHash("sha256").update(content, "utf8").digest("hex")}`;
 }
+
+const EMPTY_CONTENT_HASH = hashContent("");
 
 export function createDocId() {
   return `doc-${randomUUID()}`;
@@ -500,11 +503,20 @@ export class Vault {
     }
     const dirs = new Set([dir, doc.id]);
     if (isRecordedName(legacyTitle)) dirs.add(legacyTitle);
-    for (const name of names) {
-      for (const directory of dirs) {
-        const file = path.join(this.docsDir, directory, `${name}.${index.noteFileExtension}`);
-        const content = await readIfExists(file);
-        if (content !== null) return { file, content };
+    // 設定の拡張子を先にすべて探し、なければもう一方も探す（iOS の VaultStore と
+    // 同じ）。別の端末が拡張子を切り替えた直後は、index.json だけが先に届き、
+    // ファイルはまだ前の拡張子のことがある。見つけたファイルは次の公開で
+    // 設定の拡張子へ移る（#publishNames の preferredPaths）
+    const extensions = [index.noteFileExtension, ...NOTE_FILE_EXTENSIONS.filter(
+      (extension) => extension !== index.noteFileExtension
+    )];
+    for (const extension of extensions) {
+      for (const name of names) {
+        for (const directory of dirs) {
+          const file = path.join(this.docsDir, directory, `${name}.${extension}`);
+          const content = await readIfExists(file);
+          if (content !== null) return { file, content };
+        }
       }
     }
     if (!recorded || !isRecordedName(legacyTitle)) return null;
@@ -583,7 +595,12 @@ export class Vault {
           }
           const previous = current.get(tab.id);
           const write = writes.get(tab.id);
-          if (!previous?.exists && !write) continue;
+          if (!previous?.exists && !write) {
+            // ファイルが見つからないタブも記録名は残す。外すと、遅れて届いた
+            // ファイルを（ID 名でしか探さず）見つけられなくなる
+            if (index.fileNames[tab.id]) names[tab.id] = index.fileNames[tab.id];
+            continue;
+          }
           const content = write?.content ?? previous.content;
           const { name, file, created: isNew } = await this.#writeNamedTab(
             doc, tab, content, { previous, extension, preferredPath: preferredPaths.get(tab.id), reservedNames }
@@ -769,6 +786,36 @@ export class Vault {
     return (await this.#findTabFile(index, doc, tab))?.content ?? null;
   }
 
+  // インデックスに載っているのにファイルが見つからない（または空の）タブは、
+  // 別のクライアントの保存が途中で失敗したあとなどに起きる。直近の控えを探す。
+  // 戻すのは、いちばん新しい控えがゴミ箱の控え（消したときの内容）のときだけ。
+  // .history の控えは「上書きされる前の内容」で、いまの内容より 1 版古い。
+  // iCloud の反映待ちで見えないだけのファイルをそれで戻すと、次の保存で
+  // 古い版を書き戻してしまう
+  async #recoverableContent(tabId) {
+    const candidates = [];
+    const historyDir = path.join(this.historyDir, tabId);
+    const historyNames = await fs.readdir(historyDir).catch(() => []);
+    for (const name of historyNames) {
+      candidates.push({ name, file: path.join(historyDir, name), fromTrash: false });
+    }
+    const suffix = `-tab-${tabId}.yaml`;
+    const trashNames = await fs.readdir(this.trashDir).catch(() => []);
+    for (const name of trashNames) {
+      if (name.endsWith(suffix)) {
+        candidates.push({ name, file: path.join(this.trashDir, name), fromTrash: true });
+      }
+    }
+    const hasHistory = historyNames.length > 0;
+    // 名前の先頭が ISO 時刻なので、文字列の降順が新しい順になる
+    candidates.sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
+    for (const { file, fromTrash } of candidates) {
+      const content = await readIfExists(file);
+      if (content !== null) return { content: fromTrash ? content : null, hasHistory };
+    }
+    return { content: null, hasHistory };
+  }
+
   async #loadCurrentTabs(index, docId = null) {
     const map = new Map();
 
@@ -799,12 +846,28 @@ export class Vault {
     const index = await this.readIndex();
     const hashes = {};
     const documents = [];
+    const recoveredTabs = [];
 
     for (const doc of index.documents) {
       const tabs = [];
       for (const tab of doc.tabs) {
         const stored = await this.#readTabFile(index, doc, tab);
-        const content = stored ?? "";
+        let content = stored ?? "";
+        let recovered = false;
+        if (stored === null || stored === "") {
+          const candidate = await this.#recoverableContent(tab.id);
+          // ファイルごと消えているなら直近の控えを戻す。空ファイルは、
+          // 上書きの履歴がなく削除済みの控えだけがあるときに戻す（保存の
+          // 取り違えで空になったもので、利用者が消したものではない）
+          const restorable = stored === null
+            ? Boolean(candidate.content)
+            : Boolean(candidate.content) && !candidate.hasHistory;
+          if (restorable) {
+            content = candidate.content;
+            recovered = true;
+            recoveredTabs.push(tab.id);
+          }
+        }
         tabs.push({
           id: tab.id,
           title: tab.title,
@@ -812,8 +875,10 @@ export class Vault {
           createdAt: tab.createdAt,
           updatedAt: tab.updatedAt,
         });
-        // ファイルが欠けている場合は hash を返さない。次の保存で空として書き直す。
-        if (stored !== null) hashes[tab.id] = hashContent(content);
+        // ファイルが欠けている場合は hash を返さない。次の保存で書き直す。
+        // 空ファイルから控えを戻したときは、いまのファイルの hash を基点に
+        // 返す（次の保存で戻した内容を書き込むため）
+        if (stored !== null) hashes[tab.id] = hashContent(stored);
       }
       documents.push({
         id: doc.id,
@@ -835,6 +900,7 @@ export class Vault {
         hashes,
         baseDocIds: documents.map((doc) => doc.id),
         root: this.root,
+        recovered: recoveredTabs,
       },
     };
   }
@@ -919,7 +985,29 @@ export class Vault {
               recordConflict(doc.id, tab, cur, false);
               finalContentHash = cur.hash;
             }
+          } else if (cur) {
+            // インデックスには載っているがファイルが見つからないタブ。iCloud の
+            // 反映待ちや、別の端末の改名・移動の途中でも起きるので、消えたとは
+            // 扱わない（扱うとタブがインデックスから外れ、遅れて届いたファイルが
+            // 宙に浮く）。タブはインデックスに残し、
+            // - エディタが前に読んでいて手を付けていない（localHash === baseHash）
+            //   なら、何も書かず baseHash を返して待つ。hash を返さないと次の
+            //   保存が base なしになり、遅れて届く別の端末の版を古い内容で上書きする
+            // - base がなく空なら書かない。読み込めなかっただけの内容を空で消さない
+            // - エディタで書き換えた、または base がなく中身がある（控えから
+            //   戻した内容など）なら書き込む
+            if (baseHash && localHash === baseHash) {
+              finalContentHash = baseHash;
+            } else if (baseHash || localHash !== EMPTY_CONTENT_HASH) {
+              writes.set(tab.id, {
+                docId: doc.id,
+                content: tab.content,
+                hash: localHash,
+              });
+              finalContentHash = localHash;
+            }
           } else if (baseHash) {
+            // インデックスから外れたタブ（MCP や別の端末で削除された）
             if (localHash === baseHash) {
               removed.push(tab.id);
               continue;
@@ -1001,6 +1089,7 @@ export class Vault {
         const keptTabs = [];
 
         for (const meta of currentDoc.tabs) {
+          if (incomingTabIds.has(meta.id)) continue;
           if (wasBaseDoc && Object.prototype.hasOwnProperty.call(base, meta.id)) {
             deletes.set(meta.id, { docId: currentDoc.id });
             removed.push(meta.id);
@@ -1032,13 +1121,6 @@ export class Vault {
         if (prev?.exists) await this.#snapshot(op.docId, tabId, prev.content);
       }
 
-      for (const [tabId, op] of deletes) {
-        const prev = current.get(tabId);
-        if (prev?.exists) {
-          await this.#trashTab(op.docId, tabId, prev);
-        }
-      }
-
       const activeDocumentId = finalDocs.some(
         (doc) => doc.id === incoming.activeDocumentId
       )
@@ -1048,6 +1130,15 @@ export class Vault {
           : finalDocs[0]?.id ?? null;
 
       await this.#publishNames({ ...index, ui: { activeDocumentId } }, finalDocs, current, writes);
+      // 消したタブのファイルは、インデックスの書き換えが済んでからゴミ箱へ移す。
+      // 先に移すと、公開に失敗したときインデックスだけが古いまま残り、
+      // 次の読み込みで内容を失った扱いになる
+      for (const [tabId, op] of deletes) {
+        const prev = current.get(tabId);
+        if (prev?.exists) {
+          await this.#trashTab(op.docId, tabId, prev);
+        }
+      }
       for (const tabId of deletes.keys()) await this.#removePreviousFile(current.get(tabId));
 
       return {

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { Vault } from "../lib/vault.js";
+import { Vault, hashContent } from "../lib/vault.js";
 
 async function makeVault() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "sympl-test-"));
@@ -334,6 +334,43 @@ test("editor deletion removes the file and index entry", async (t) => {
   await assert.rejects(vault.readTab(tabB.id), /見つかりません/);
 });
 
+test("moving the last tab out of a removed document preserves its content", async (t) => {
+  const { vault, cleanup } = await makeVault();
+  t.after(cleanup);
+  await vault.setNoteFileExtension("md");
+  const content = "note: moved\n";
+  const source = (await vault.createDocument({
+    title: "移動元",
+    tabs: [{ title: "メモ", content }],
+  })).data.document;
+  const target = (await vault.createDocument({
+    title: "移動先",
+    tabs: [{ title: "メモ", content: "note: existing\n" }],
+  })).data.document;
+  const { data } = await vault.loadState();
+  const [from, to] = [source, target].map(({ id }) =>
+    data.state.documents.find((doc) => doc.id === id)
+  );
+  const [moved] = from.tabs;
+  to.tabs.push(moved);
+  data.state.documents = [to];
+  data.state.activeDocumentId = to.id;
+
+  const saved = await vault.saveState({
+    state: data.state,
+    baseHashes: data.hashes,
+    baseDocIds: data.baseDocIds,
+  });
+
+  assert.deepEqual(saved.data.removed, []);
+  assert.deepEqual(saved.data.removedDocuments, [from.id]);
+  assert.deepEqual(await fs.readdir(vault.trashDir), []);
+  const reloaded = (await vault.loadState()).data.state.documents;
+  assert.deepEqual(reloaded.map(({ id }) => id), [to.id]);
+  assert.deepEqual(reloaded[0].tabs.map((tab) => tab.content), ["note: existing\n", content]);
+  assert.equal(reloaded[0].tabs[1].id, moved.id);
+});
+
 test("documents created while the editor is open are preserved", async (t) => {
   const { vault, cleanup } = await makeVault();
   t.after(cleanup);
@@ -534,4 +571,246 @@ test("history keeps previous versions", async (t) => {
   );
   assert.ok(contents.includes("v: 1\n"));
   assert.ok(contents.includes("v: 2\n"));
+});
+
+test("a tab whose file is briefly missing stays in the index and is found again", async (t) => {
+  const { vault, root, cleanup } = await makeVault();
+  t.after(cleanup);
+
+  const created = await vault.createDocument({
+    title: "ノート",
+    tabs: [
+      { title: "A", content: "a: 1\n" },
+      { title: "B", content: "b: 1\n" },
+    ],
+  });
+  const tabB = created.data.document.tabs[1];
+  const loaded = await vault.loadState();
+  // iCloud の反映待ちや別の端末の改名の途中で、ファイルだけが一時的に見えない
+  const fileB = path.join(root, "docs", "ノート", "B.yaml");
+  await fs.unlink(fileB);
+
+  const saved = await vault.saveState({
+    state: loaded.data.state,
+    baseHashes: loaded.data.hashes,
+    baseDocIds: loaded.data.baseDocIds,
+  });
+  assert.deepEqual(saved.data.removed, []);
+  assert.deepEqual(saved.data.conflicts, []);
+  // 手を付けていないタブは書き直さず、base を保ったまま待つ
+  assert.equal(saved.data.hashes[tabB.id], loaded.data.hashes[tabB.id]);
+  assert.deepEqual(await fs.readdir(vault.trashDir), []);
+  const again = await vault.saveState({
+    state: loaded.data.state,
+    baseHashes: saved.data.hashes,
+    baseDocIds: loaded.data.baseDocIds,
+  });
+  assert.deepEqual(again.data.removed, []);
+  await assert.rejects(fs.access(fileB));
+
+  // 遅れて届いたファイルを、記録名で見つける
+  await fs.writeFile(fileB, "b: 2\n");
+  const reloaded = await vault.loadState();
+  assert.deepEqual(
+    reloaded.data.state.documents[0].tabs.map((tab) => tab.content),
+    ["a: 1\n", "b: 2\n"]
+  );
+});
+
+test("a tab file still in the other extension is read until it is migrated", async (t) => {
+  const { vault, root, cleanup } = await makeVault();
+  t.after(cleanup);
+
+  const doc = (await vault.createDocument({
+    title: "同期", tabs: [{ title: "メモ", content: "note: yaml\n" }],
+  })).data.document;
+  // 別の端末が .md に切り替え、index.json だけが先に届いた状態
+  const index = await vault.readIndex();
+  await vault.writeIndex({ ...index, noteFileExtension: "md" });
+
+  const loaded = await vault.loadState();
+  const tabId = doc.tabs[0].id;
+  assert.equal(loaded.data.state.documents[0].tabs[0].content, "note: yaml\n");
+  assert.equal(loaded.data.hashes[tabId], hashContent("note: yaml\n"));
+
+  // 次の保存で設定の拡張子へ移る
+  loaded.data.state.documents[0].tabs[0].content = "note: md\n";
+  await vault.saveState({
+    state: loaded.data.state,
+    baseHashes: loaded.data.hashes,
+    baseDocIds: loaded.data.baseDocIds,
+  });
+  assert.deepEqual(await fs.readdir(path.join(root, "docs", "同期")), ["メモ.md"]);
+  assert.equal((await vault.readTab(tabId)).data.content, "note: md\n");
+});
+
+async function onlyNoteFile(vault) {
+  const [folder] = await fs.readdir(vault.docsDir);
+  const dir = path.join(vault.docsDir, folder);
+  const name = (await fs.readdir(dir)).find(
+    (entry) => entry.endsWith(".yaml") || entry.endsWith(".md")
+  );
+  return path.join(dir, name);
+}
+
+test("a tab file that went missing is not rewritten as empty", async (t) => {
+  const { vault, cleanup } = await makeVault();
+  t.after(cleanup);
+
+  const created = await vault.createDocument({
+    title: "ノート",
+    tabs: [{ title: "タブ 1", content: "a: 1\n" }],
+  });
+  const tabId = created.data.document.tabs[0].id;
+  await fs.unlink(await onlyNoteFile(vault));
+
+  // ファイルだけが失われた状態は、中身なし・hash なしで読み込まれる
+  const loaded = await vault.loadState();
+  assert.equal(loaded.data.state.documents[0].tabs[0].content, "");
+  assert.equal(loaded.data.hashes[tabId], undefined);
+  assert.deepEqual(loaded.data.recovered, []);
+
+  // そのまま保存しても、空のファイルを作り直してはいけない
+  await vault.saveState({
+    state: loaded.data.state,
+    baseHashes: loaded.data.hashes,
+    baseDocIds: loaded.data.baseDocIds,
+  });
+  const folder = (await fs.readdir(vault.docsDir))[0];
+  const left = (await fs.readdir(path.join(vault.docsDir, folder))).filter(
+    (entry) => entry.endsWith(".yaml") || entry.endsWith(".md")
+  );
+  assert.deepEqual(left, []);
+
+  // タブはインデックスに残る
+  const reloaded = await vault.loadState();
+  assert.equal(reloaded.data.state.documents[0].tabs.length, 1);
+});
+
+test("a tab whose file is missing is restored from the newest copy and written back", async (t) => {
+  const { vault, cleanup } = await makeVault();
+  t.after(cleanup);
+
+  const created = await vault.createDocument({
+    title: "ノート",
+    tabs: [{ title: "タブ 1", content: "a: 1\n" }],
+  });
+  const tabId = created.data.document.tabs[0].id;
+  await fs.unlink(await onlyNoteFile(vault));
+  // 上書き前の控え（1 版古い）より、消したときのゴミ箱の控えが新しい
+  const historyDir = path.join(vault.historyDir, tabId);
+  await fs.mkdir(historyDir, { recursive: true });
+  await fs.writeFile(
+    path.join(historyDir, "2026-01-01T00-00-00-000Z-abcdef.yaml"),
+    "a: 0\n"
+  );
+  await fs.writeFile(
+    path.join(vault.trashDir, `2026-02-01T00-00-00-000Z-tab-${tabId}.yaml`),
+    "a: 1\n"
+  );
+
+  const loaded = await vault.loadState();
+  assert.deepEqual(loaded.data.recovered, [tabId]);
+  assert.equal(loaded.data.state.documents[0].tabs[0].content, "a: 1\n");
+  assert.equal(loaded.data.hashes[tabId], undefined);
+
+  const saved = await vault.saveState({
+    state: loaded.data.state,
+    baseHashes: loaded.data.hashes,
+    baseDocIds: loaded.data.baseDocIds,
+  });
+  assert.deepEqual(saved.data.conflicts, []);
+  assert.equal((await vault.readTab(tabId)).data.content, "a: 1\n");
+  assert.match(saved.data.hashes[tabId], /^sha256:/);
+});
+
+test("a missing tab file is not restored from an overwrite copy, which is one version old", async (t) => {
+  const { vault, cleanup } = await makeVault();
+  t.after(cleanup);
+
+  const created = await vault.createDocument({
+    title: "ノート",
+    tabs: [{ title: "タブ 1", content: "a: 1\n" }],
+  });
+  const tabId = created.data.document.tabs[0].id;
+  const historyDir = path.join(vault.historyDir, tabId);
+  await fs.mkdir(historyDir, { recursive: true });
+  await fs.writeFile(
+    path.join(vault.trashDir, `2026-01-01T00-00-00-000Z-tab-${tabId}.yaml`),
+    "a: 0\n"
+  );
+  await fs.writeFile(
+    path.join(historyDir, "2026-02-01T00-00-00-000Z-abcdef.yaml"),
+    "a: 1\n"
+  );
+  // iCloud の反映待ちで見えないだけかもしれない
+  await fs.unlink(await onlyNoteFile(vault));
+
+  const loaded = await vault.loadState();
+  assert.deepEqual(loaded.data.recovered, []);
+  assert.equal(loaded.data.state.documents[0].tabs[0].content, "");
+
+  await vault.saveState({
+    state: loaded.data.state,
+    baseHashes: loaded.data.hashes,
+    baseDocIds: loaded.data.baseDocIds,
+  });
+  // 古い版を書き戻さない
+  const [folder] = await fs.readdir(vault.docsDir);
+  assert.deepEqual(await fs.readdir(path.join(vault.docsDir, folder)), []);
+});
+
+test("an emptied tab file is restored from the trash only without overwrite history", async (t) => {
+  const { vault, cleanup } = await makeVault();
+  t.after(cleanup);
+
+  const created = await vault.createDocument({
+    title: "ノート",
+    tabs: [
+      { title: "戻す", content: "a: 1\n" },
+      { title: "消した", content: "b: 1\n" },
+    ],
+  });
+  const [restoreTab, clearedTab] = created.data.document.tabs;
+  const index = await vault.readIndex();
+  const doc = index.documents[0];
+  const fileFor = (title) => {
+    const tab = doc.tabs.find((entry) => entry.title === title);
+    return vault.tabPath(doc, tab, index.fileNames, index.noteFileExtension);
+  };
+
+  // 保存の取り違えで空になったファイル（上書きの履歴はない）
+  await fs.writeFile(fileFor("戻す"), "");
+  await fs.writeFile(
+    path.join(vault.trashDir, `2026-01-01T00-00-00-000Z-tab-${restoreTab.id}.yaml`),
+    "a: 1\n"
+  );
+  // 利用者が自分で空にしたファイル（上書きの履歴がある）
+  await fs.writeFile(fileFor("消した"), "");
+  await fs.mkdir(path.join(vault.historyDir, clearedTab.id), { recursive: true });
+  await fs.writeFile(
+    path.join(vault.historyDir, clearedTab.id, "2026-01-01T00-00-00-000Z-abcdef.yaml"),
+    "b: 1\n"
+  );
+  await fs.writeFile(
+    path.join(vault.trashDir, `2026-01-01T00-00-00-000Z-tab-${clearedTab.id}.yaml`),
+    "b: 1\n"
+  );
+
+  const loaded = await vault.loadState();
+  assert.deepEqual(loaded.data.recovered, [restoreTab.id]);
+  const [restored, cleared] = loaded.data.state.documents[0].tabs;
+  assert.equal(restored.content, "a: 1\n");
+  assert.equal(cleared.content, "");
+  assert.equal(loaded.data.hashes[restoreTab.id], hashContent(""));
+  assert.equal(loaded.data.hashes[clearedTab.id], hashContent(""));
+
+  const saved = await vault.saveState({
+    state: loaded.data.state,
+    baseHashes: loaded.data.hashes,
+    baseDocIds: loaded.data.baseDocIds,
+  });
+  assert.deepEqual(saved.data.conflicts, []);
+  assert.equal((await vault.readTab(restoreTab.id)).data.content, "a: 1\n");
+  assert.equal((await vault.readTab(clearedTab.id)).data.content, "");
 });
