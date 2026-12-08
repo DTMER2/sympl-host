@@ -98,7 +98,7 @@ test("findUnpackedSymplIds finds a Sympl folder loaded unpacked, and nothing els
 });
 
 test("setup registers Chrome, the AI clients and the skills; uninstall takes them back", async (t) => {
-  const { home, ctx, log, run } = sandbox(t);
+  const { home, ctx, env, log, run } = sandbox(t);
 
   // 入っているクライアントと、利用者の既存の設定
   const desktopConfig = claudeDesktopConfigPath(ctx);
@@ -167,7 +167,8 @@ test("setup registers Chrome, the AI clients and the skills; uninstall takes the
   assert.match(run("status").stdout, new RegExp(`ノートの保存先: ${vault}`));
 
   // native host がラッパー経由で応答する
-  const hello = await nativeHello(host.path, { ...process.env, HOME: home });
+  // setup と同じ環境で動かす（XDG_CONFIG_HOME などが本物の設定を指さないように）
+  const hello = await nativeHello(host.path, env);
   assert.equal(hello.ok, true);
   assert.equal(hello.data.version, VERSION);
   assert.equal(hello.data.root, vault);
