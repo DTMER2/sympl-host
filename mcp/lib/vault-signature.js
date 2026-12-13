@@ -1,6 +1,8 @@
 import fsp from "node:fs/promises";
 import path from "node:path";
 
+import { NOTE_FILE_EXTENSIONS } from "./vault-filenames.js";
+
 // What the native host compares to report changes: mtime and size of each file,
 // index.json and docs/<folder>/<note>.yaml|.md (folders and notes are named after
 // titles). Keys are "index" or "<folder>/<file>".
@@ -8,7 +10,7 @@ import path from "node:path";
 // Taking in the whole Vault at once would also mark a change from another device
 // that arrived over iCloud during the save, and the editor would never hear of it.
 
-const NOTE_FILE = /\.(?:yaml|md)$/;
+const NOTE_FILE = new RegExp(`\\.(?:${NOTE_FILE_EXTENSIONS.join("|")})$`);
 const INDEX_KEY = "index";
 
 // macOS treats names in different Unicode normalizations as one file, and readdir

@@ -320,7 +320,7 @@ test("native messaging host saves, loads and watches the vault", { timeout: 3000
   await sleep(3000);
   assert.deepEqual(events, [], "the host echoed its own save as a change");
 
-  // .md へ変更したファイルも、外部編集を監視する。
+  // Files switched to .md are watched for outside edits too
   await fs.writeFile(
     path.join(vault, "docs", "native", "tab.md"),
     "changed: true\n",

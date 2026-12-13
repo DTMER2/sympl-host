@@ -586,7 +586,7 @@ test("a tab whose file is briefly missing stays in the index and is found again"
   });
   const tabB = created.data.document.tabs[1];
   const loaded = await vault.loadState();
-  // iCloud の反映待ちや別の端末の改名の途中で、ファイルだけが一時的に見えない
+  // While iCloud is still delivering, or another device is renaming, only the file is briefly missing
   const fileB = path.join(root, "docs", "ノート", "B.yaml");
   await fs.unlink(fileB);
 
@@ -597,7 +597,7 @@ test("a tab whose file is briefly missing stays in the index and is found again"
   });
   assert.deepEqual(saved.data.removed, []);
   assert.deepEqual(saved.data.conflicts, []);
-  // 手を付けていないタブは書き直さず、base を保ったまま待つ
+  // A tab nobody touched is not rewritten; it keeps its base and waits
   assert.equal(saved.data.hashes[tabB.id], loaded.data.hashes[tabB.id]);
   assert.deepEqual(await fs.readdir(vault.trashDir), []);
   const again = await vault.saveState({
@@ -608,7 +608,7 @@ test("a tab whose file is briefly missing stays in the index and is found again"
   assert.deepEqual(again.data.removed, []);
   await assert.rejects(fs.access(fileB));
 
-  // 遅れて届いたファイルを、記録名で見つける
+  // The file that arrives late is found by its recorded name
   await fs.writeFile(fileB, "b: 2\n");
   const reloaded = await vault.loadState();
   assert.deepEqual(
@@ -624,7 +624,7 @@ test("a tab file still in the other extension is read until it is migrated", asy
   const doc = (await vault.createDocument({
     title: "同期", tabs: [{ title: "メモ", content: "note: yaml\n" }],
   })).data.document;
-  // 別の端末が .md に切り替え、index.json だけが先に届いた状態
+  // Another device switched to .md, and only index.json has arrived so far
   const index = await vault.readIndex();
   await vault.writeIndex({ ...index, noteFileExtension: "md" });
 
@@ -633,7 +633,7 @@ test("a tab file still in the other extension is read until it is migrated", asy
   assert.equal(loaded.data.state.documents[0].tabs[0].content, "note: yaml\n");
   assert.equal(loaded.data.hashes[tabId], hashContent("note: yaml\n"));
 
-  // 次の保存で設定の拡張子へ移る
+  // The next save moves it to the chosen extension
   loaded.data.state.documents[0].tabs[0].content = "note: md\n";
   await vault.saveState({
     state: loaded.data.state,
@@ -664,13 +664,13 @@ test("a tab file that went missing is not rewritten as empty", async (t) => {
   const tabId = created.data.document.tabs[0].id;
   await fs.unlink(await onlyNoteFile(vault));
 
-  // ファイルだけが失われた状態は、中身なし・hash なしで読み込まれる
+  // A tab whose file alone is gone is read with no content and no hash
   const loaded = await vault.loadState();
   assert.equal(loaded.data.state.documents[0].tabs[0].content, "");
   assert.equal(loaded.data.hashes[tabId], undefined);
   assert.deepEqual(loaded.data.recovered, []);
 
-  // そのまま保存しても、空のファイルを作り直してはいけない
+  // Saving it as it is must not create an empty file again
   await vault.saveState({
     state: loaded.data.state,
     baseHashes: loaded.data.hashes,
@@ -682,7 +682,7 @@ test("a tab file that went missing is not rewritten as empty", async (t) => {
   );
   assert.deepEqual(left, []);
 
-  // タブはインデックスに残る
+  // The tab stays in the index
   const reloaded = await vault.loadState();
   assert.equal(reloaded.data.state.documents[0].tabs.length, 1);
 });
@@ -697,7 +697,7 @@ test("a tab whose file is missing is restored from the newest copy and written b
   });
   const tabId = created.data.document.tabs[0].id;
   await fs.unlink(await onlyNoteFile(vault));
-  // 上書き前の控え（1 版古い）より、消したときのゴミ箱の控えが新しい
+  // The trash copy made at deletion is newer than the history copy made before the last overwrite
   const historyDir = path.join(vault.historyDir, tabId);
   await fs.mkdir(historyDir, { recursive: true });
   await fs.writeFile(
@@ -745,7 +745,7 @@ test("a missing tab file is not restored from an overwrite copy, which is one ve
     path.join(historyDir, "2026-02-01T00-00-00-000Z-abcdef.yaml"),
     "a: 1\n"
   );
-  // iCloud の反映待ちで見えないだけかもしれない
+  // It may only be on its way over iCloud
   await fs.unlink(await onlyNoteFile(vault));
 
   const loaded = await vault.loadState();
@@ -757,7 +757,7 @@ test("a missing tab file is not restored from an overwrite copy, which is one ve
     baseHashes: loaded.data.hashes,
     baseDocIds: loaded.data.baseDocIds,
   });
-  // 古い版を書き戻さない
+  // An older version is not written back
   const [folder] = await fs.readdir(vault.docsDir);
   assert.deepEqual(await fs.readdir(path.join(vault.docsDir, folder)), []);
 });
@@ -775,12 +775,13 @@ test("a body-only save leaves index.json alone and the file time becomes updated
   doc.tabs[0].content = "a: 2\n";
   doc.tabs[0].updatedAt = doc.updatedAt = Date.now() + 5000;
   data.state.activeDocumentId = doc.id;
-  doc.activeTabId = doc.tabs[1].id; // 開いているタブの切り替えも構造ではない
+  doc.activeTabId = doc.tabs[1].id; // Switching the open tab is not a structural change either
   await vault.saveState({ state: data.state, baseHashes: data.hashes, baseDocIds: data.baseDocIds });
 
   assert.equal(await fs.readFile(vault.indexPath, "utf8"), before);
   assert.equal(await fs.readFile(path.join(root, "docs", "A", "メモ.yaml"), "utf8"), "a: 2\n");
-  const future = new Date(Date.now() + 60_000);
+  // Whole seconds: a time with milliseconds can come back 1ms off from fs.stat
+  const future = new Date(Math.floor(Date.now() / 1000) * 1000 + 60_000);
   await fs.utimes(path.join(root, "docs", "A", "メモ.yaml"), future, future);
   const reloaded = (await vault.loadState()).data.state.documents[0];
   assert.equal(reloaded.tabs[0].updatedAt, future.getTime());
@@ -820,7 +821,7 @@ test("tabs and documents only in an iCloud conflict version of index.json come b
   const doc = (await vault.createDocument({ title: "A", tabs: [{ title: "メモ", content: "a: 1\n" }] })).data.document;
   const winner = await vault.readIndex();
 
-  // 負けた版: A にタブ「別」、新しいドキュメント B、削除済みのタブ「消した」
+  // The losing version: tab "別" in A, a new document B, and the deleted tab "消した"
   const lost = structuredClone(winner);
   lost.documents[0].tabs.push({ id: "tab-lost", title: "別", createdAt: 1, updatedAt: 1 });
   lost.documents[0].tabs.push({ id: "tab-deleted", title: "消した", createdAt: 1, updatedAt: 1 });
@@ -863,7 +864,7 @@ test("a different body in an iCloud conflict version of a tab file becomes a con
   assert.equal(tabs[1].id, conflictCopyId(doc.tabs[0].id, "theirs: 1\n"));
   assert.deepEqual(conflicts.resolved[file], ["same", "theirs"]);
 
-  // 同じ競合がもう一度届いても（別の端末がまだ解決していない）、コピーは増えない
+  // The same conflict arriving again (another device has not resolved it yet) adds no second copy
   conflicts.versions[file] = [{ id: "again", content: "theirs: 1\n" }];
   assert.equal((await vault.loadState()).data.state.documents[0].tabs.length, 2);
 });
