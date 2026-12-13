@@ -6,6 +6,19 @@ import path from "node:path";
 import { cloudConflictsFor } from "./cloud-conflicts.js";
 import { resolveVaultPath } from "./config.js";
 import { NotesError, assert } from "./errors.js";
+import {
+  DEFAULT_NOTE_FILE_EXTENSION,
+  MAX_NAME_BYTES,
+  NOTE_FILE_EXTENSIONS,
+  cleanFileNamePart,
+  filenameKey,
+  isNoteFileExtension,
+  isRecordedName,
+  legacyNamePart,
+  limitNameBytes,
+  noteFileExtension,
+  tabFileName,
+} from "./vault-filenames.js";
 import { validateYaml } from "./yaml.js";
 
 export const SCHEMA_VERSION = 2;
@@ -27,8 +40,6 @@ const LOCK_TIMEOUT_MS = 5000;
 const LOCK_STALE_MS = 30000;
 const PARTIAL_HASH_PREFIX = "partial:";
 const LOCK_RETRY_MS = 30;
-const DEFAULT_NOTE_FILE_EXTENSION = "yaml";
-const NOTE_FILE_EXTENSIONS = ["yaml", "md"];
 const LOCK_HEARTBEAT_MS = 5000;
 // A lock whose holder is a live process on this machine is only broken after this long
 const LOCK_ALIVE_STALE_MS = 5 * 60000;
@@ -198,8 +209,11 @@ function detectImageType(buffer, fallback = "image/png") {
   if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
     return "image/jpeg";
   }
-  if (buffer.length >= 12 && buffer.subarray(0, 4).toString("ascii") === "RIFF" &&
-    buffer.subarray(8, 12).toString("ascii") === "WEBP") {
+  if (
+    buffer.length >= 12 &&
+    buffer.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buffer.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
     return "image/webp";
   }
   if (buffer.subarray(0, 6).toString("ascii") === "GIF87a" ||
@@ -217,50 +231,6 @@ async function readIfExists(file) {
     throw error;
   }
 }
-
-/* ---------- ファイル名（設定したタイトルから作る） ---------- */
-
-// ファイル名に使えない文字を _ に置き換え、両端の空白や予約名を避ける。
-const UNSAFE_FILENAME = /[\\/:*?"<>|\u0000-\u001f]/g;
-const RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
-const MAX_NAME_BYTES = 240;
-
-function limitNameBytes(name, maximum) {
-  let result = "";
-  let bytes = 0;
-  for (const character of name) {
-    bytes += Buffer.byteLength(character);
-    if (bytes > maximum) break;
-    result += character;
-  }
-  return result.replace(/[. ]+$/, "");
-}
-
-function cleanFileNamePart(value) {
-  const text = typeof value === "string" ? value.replace(UNSAFE_FILENAME, "_").trim() : "";
-  const name = limitNameBytes(text.replace(/^\.+/, ""), 115);
-  return RESERVED_NAMES.test(name) ? `_${name}` : name;
-}
-
-function legacyNamePart(title) {
-  return title.replace(UNSAFE_FILENAME, "_").trim().slice(0, 80);
-}
-
-function filenameKey(name) {
-  return name.normalize("NFC").toLowerCase();
-}
-
-function isRecordedName(name) {
-  return typeof name === "string" && name !== "." && name !== ".." &&
-    name.length > 0 && !/[\\/:*?"<>|\u0000-\u001f]/.test(name) &&
-    Buffer.byteLength(name, "utf8") <= 250;
-}
-
-function tabFileName(tab) {
-  return cleanFileNamePart(tab.title) || tab.id;
-}
-
-/* ---------- index.json ---------- */
 
 function emptyIndex() {
   return {
@@ -325,12 +295,12 @@ function normalizeIndex(raw) {
     documents,
     ui: { activeDocumentId },
     fileNames: normalizeFileNames(raw?.fileNames),
-    noteFileExtension: raw.noteFileExtension === "md" ? "md" : DEFAULT_NOTE_FILE_EXTENSION,
+    noteFileExtension: noteFileExtension(raw.noteFileExtension),
   };
 }
 
-// タブ ID → 拡張子を除いた実ファイル名。タイトルは持たない：リネームは
-// すべて ID で記録する（タイトルを変えると次回の書き込みで作り直す）。
+// Tab id → the name of its file without the extension. Keyed by id, not title:
+// a title change is written out under a new name on the next save
 function normalizeFileNames(value) {
   const names = Object.create(null);
   if (!value || typeof value !== "object" || Array.isArray(value)) return names;
@@ -522,9 +492,8 @@ export class Vault {
     return path.join(this.root, ".trash");
   }
 
-  // ドキュメントのフォルダ。リネーム済み（fileNames に tab ごとの記録のある）
-  // ドキュメントはタイトル名のフォルダ、記録のない（旧形式の）ドキュメントは
-  // ID 名のフォルダ。title を渡さなければ ID 名。
+  // The folder that new files of a document are written to: named after the
+  // title, or after the id when no title is given or nothing usable is left
   docDir(docId, title = null) {
     assert(isSafeId(docId), "INVALID_ARGUMENT", `不正なドキュメント ID: ${docId}`);
     const cleaned = title ? cleanFileNamePart(title) : "";
@@ -532,18 +501,18 @@ export class Vault {
     return path.join(this.docsDir, name);
   }
 
-  // タブのファイル。docDir と同じ規則でフォルダを決めてから fileNames を引く。
+  // Where a tab's file is expected: the folder from #docDirName, the recorded name
+  // or else the title. Reading goes through #findTabFile, which also finds older names
   tabPath(doc, tab, fileNames, extension = DEFAULT_NOTE_FILE_EXTENSION) {
     assert(isSafeId(tab.id), "INVALID_ARGUMENT", `不正なタブ ID: ${tab.id}`);
     const dirName = this.#docDirName(doc, fileNames);
     const name = fileNames[tab.id] ?? tabFileName(tab);
-    const suffix = extension === "md" ? "md" : DEFAULT_NOTE_FILE_EXTENSION;
-    return path.join(this.docsDir, dirName, `${name}.${suffix}`);
+    return path.join(this.docsDir, dirName, `${name}.${noteFileExtension(extension)}`);
   }
 
-  // index.fileNames を見ながら、このドキュメントのフォルダ名を決める。
-  // タイトルがファイル名に使えて、記録のあるタブが 1 つでもあれば（＝移行
-  // 済み・リネーム済み）タイトル名。さもなくば ID 名（旧形式のまま）。
+  // The folder a document's files are in now. A document with any recorded file
+  // name has been written in the title-based layout, so its folder is named after
+  // the title; otherwise it is still in the id-named folder of schemaVersion 1
   #docDirName(doc, fileNames = {}) {
     const cleaned = cleanFileNamePart(doc.title);
     if (!cleaned) return doc.id;
@@ -607,7 +576,7 @@ export class Vault {
   }
 
   async setNoteFileExtension(extension) {
-    assert(extension === "yaml" || extension === "md", "INVALID_ARGUMENT", "同期ファイルの保存形式が不正です");
+    assert(isNoteFileExtension(extension), "INVALID_ARGUMENT", "同期ファイルの保存形式が不正です");
     return this.withLock(async () => {
       const index = await this.readIndex();
       if (extension === index.noteFileExtension) return extension;
@@ -625,17 +594,18 @@ export class Vault {
     const names = recorded ? [recorded, tab.id] : [tab.id];
     const legacyTitle = legacyNamePart(doc.title);
     const legacyName = [legacyTitle, legacyNamePart(tab.title)].filter(Boolean).join(" - ");
-    // 古いインデックスが書き直されると、タブのファイル名が80文字に切られていた。
+    // When an older version rewrote the index, it cut the recorded tab name at 80
+    // characters while the file kept the full name
     if (recorded && legacyName.length > 80 && recorded === legacyName.slice(0, 80) &&
         isRecordedName(legacyName) && !Object.values(index.fileNames).includes(legacyName)) {
       names.push(legacyName);
     }
     const dirs = new Set([dir, doc.id]);
     if (isRecordedName(legacyTitle)) dirs.add(legacyTitle);
-    // 設定の拡張子を先にすべて探し、なければもう一方も探す（iOS の VaultStore と
-    // 同じ）。別の端末が拡張子を切り替えた直後は、index.json だけが先に届き、
-    // ファイルはまだ前の拡張子のことがある。見つけたファイルは次の公開で
-    // 設定の拡張子へ移る（#publishNames の preferredPaths）
+    // Look for the chosen extension everywhere first, then the other one (as iOS's
+    // VaultStore does). Right after another device switches the extension,
+    // index.json may arrive before the renamed files. A file found under the other
+    // extension moves to the chosen one on the next write (preferredPaths in #publishNames)
     const extensions = [index.noteFileExtension, ...NOTE_FILE_EXTENSIONS.filter(
       (extension) => extension !== index.noteFileExtension
     )];
@@ -650,7 +620,8 @@ export class Vault {
     }
     if (!recorded || !isRecordedName(legacyTitle)) return null;
 
-    // 旧版では同名フォルダに番号を付けてもインデックスに記録していなかった。
+    // Older versions numbered a folder whose title was taken ("Title 2") without
+    // recording it in the index, so look through those too
     const matches = [];
     for (const entry of await fs.readdir(this.docsDir, { withFileTypes: true })) {
       if (!entry.isDirectory() || !entry.name.startsWith(`${legacyTitle} `)) continue;
@@ -692,14 +663,24 @@ export class Vault {
         this.#wrote(file);
         return { name, file, created: true };
       } catch (error) {
-        await handle.close().catch(() => {});
-        await fs.unlink(file).catch(() => {});
+        await handle.close().catch(() => {}); // catch-ok: cleanup. The write error is what is reported
+        await fs.unlink(file).catch(() => {}); // catch-ok: a half-written file left here is not in the index
         throw error;
       }
     }
   }
 
-  async #publishNames(index, documents, current, writes = new Map(), changedDocId = null) {
+  /**
+   * Write the tabs of `documents` under their title-based names, then index.json
+   * with the names they got, then remove files left at old names.
+   * - current: tabId → what #loadCurrentTabs read (where each file is now)
+   * - writes: tabId → { content } for tabs whose content changes
+   * - onlyDocId: when set, only that document's files are touched; the others
+   *   keep their recorded names
+   * If anything fails before index.json is written, new files are removed and
+   * edited files are put back, so the Vault is as before.
+   */
+  async #publishNames(index, documents, current, { writes = new Map(), onlyDocId = null } = {}) {
     const extension = index.noteFileExtension;
     const preferredPaths = new Map();
     for (const doc of documents) {
@@ -719,15 +700,15 @@ export class Vault {
     try {
       for (const doc of documents) {
         for (const tab of doc.tabs) {
-          if (changedDocId && changedDocId !== doc.id) {
+          if (onlyDocId && onlyDocId !== doc.id) {
             if (index.fileNames[tab.id]) names[tab.id] = index.fileNames[tab.id];
             continue;
           }
           const previous = current.get(tab.id);
           const write = writes.get(tab.id);
           if (!previous?.exists && !write) {
-            // ファイルが見つからないタブも記録名は残す。外すと、遅れて届いた
-            // ファイルを（ID 名でしか探さず）見つけられなくなる
+            // Keep the recorded name of a tab whose file is missing: without it a
+            // file arriving late over iCloud would be looked for by id only
             if (index.fileNames[tab.id]) names[tab.id] = index.fileNames[tab.id];
             continue;
           }
@@ -770,11 +751,12 @@ export class Vault {
   }
 
   async #removePreviousFile(previous) {
-    // 公開後に、移動元に後続の外部編集がない場合だけ旧パスを片付ける。
+    // After the new index is written, remove the old file, but only if nobody has
+    // edited it since it was read
     if (!previous?.file || await readIfExists(previous.file).catch(() => null) !== previous.content) return;
-    await fs.unlink(previous.file).catch(() => {});
+    await fs.unlink(previous.file).catch(() => {}); // catch-ok: already gone
     this.#wrote(previous.file);
-    await fs.rmdir(path.dirname(previous.file)).catch(() => {});
+    await fs.rmdir(path.dirname(previous.file)).catch(() => {}); // catch-ok: keep it if not empty
   }
 
   imageMetadataPath(imageId) {
@@ -983,7 +965,7 @@ export class Vault {
           if (writes.size === 0) continue;
           try {
             const current = await this.#loadCurrentTabs(index, meta.id);
-            await this.#publishNames(index, index.documents, current, writes, meta.id);
+            await this.#publishNames(index, index.documents, current, { writes, onlyDocId: meta.id });
           } catch {
             // catch-ok: the write-back is a help; without a hash the next save writes it
             continue;
@@ -1109,8 +1091,6 @@ export class Vault {
       const incomingTabIds = new Set(
         incoming.documents.flatMap((doc) => doc.tabs.map((tab) => tab.id))
       );
-
-
 
       const finalDocs = [];
       const writes = new Map();
@@ -1389,7 +1369,7 @@ export class Vault {
       // Writes the tab files under their title-based names, then the index. A tab
       // moved to another document is written into that document's folder, and
       // its old file is removed once the new index is written
-      await this.#publishNames({ ...index, ui: { activeDocumentId } }, finalDocs, current, writes);
+      await this.#publishNames({ ...index, ui: { activeDocumentId } }, finalDocs, current, { writes });
 
       // Files leave only after the new index is written. Removing them first and
       // then failing to write the index would leave tabs listed without files
@@ -1454,7 +1434,7 @@ export class Vault {
       const activeDocumentId = documents.some((doc) => doc.id === incoming.activeDocumentId)
         ? incoming.activeDocumentId
         : documents[0]?.id ?? null;
-      await this.#publishNames({ ...index, ui: { activeDocumentId } }, documents, new Map(), writes);
+      await this.#publishNames({ ...index, ui: { activeDocumentId } }, documents, new Map(), { writes });
 
       return this.#readState();
     });
@@ -1604,7 +1584,7 @@ export class Vault {
         tab.id, { content: typeof inputTabs[index]?.content === "string" ? inputTabs[index].content : "" },
       ]));
       index.ui.activeDocumentId ??= doc.id;
-      await this.#publishNames(index, [doc, ...index.documents], new Map(), writes, doc.id);
+      await this.#publishNames(index, [doc, ...index.documents], new Map(), { writes, onlyDocId: doc.id });
 
       const hashes = {};
       for (let i = 0; i < metaTabs.length; i += 1) {
@@ -1620,11 +1600,6 @@ export class Vault {
     });
   }
 
-  // タイトルを変えたら、ファイル名も新しいタイトルに合わせて作り直す。
-  // previousTitle は旧フォルダ名の探索にだけ使う（doc.title はすでに新タイトル）。
-  // 古いファイルは「記録名 → タイトル名 → ID 名」を旧フォルダ・新フォルダの
-  // 順に探す。見つからなければ作らない（空ファイルで本物を隠さない）。
-
   async updateDocument(documentId, { title } = {}) {
     return this.withLock(async () => {
       const index = await this.readIndex();
@@ -1632,10 +1607,13 @@ export class Vault {
       assert(doc, "NOT_FOUND", `ドキュメントが見つかりません: ${documentId}`);
       const nextTitle = cleanTitle(title, doc.title);
       if (nextTitle !== doc.title) {
+        // Read the files under the old folder name before the title changes; the
+        // write moves them to the new one. A tab whose file is missing is not
+        // created empty, so a file still on its way is not hidden
         const current = await this.#loadCurrentTabs(index, doc.id);
         doc.title = nextTitle;
         doc.updatedAt = now();
-        await this.#publishNames(index, index.documents, current, undefined, doc.id);
+        await this.#publishNames(index, index.documents, current, { onlyDocId: doc.id });
       }
       return { ok: true, data: { document: summaryDoc(doc) } };
     });
@@ -1708,7 +1686,10 @@ export class Vault {
         : doc.tabs.length;
       doc.tabs.splice(at, 0, tab);
       doc.updatedAt = timestamp;
-      await this.#publishNames(vaultIndex, vaultIndex.documents, current, new Map([[tab.id, { content }]]), doc.id);
+      await this.#publishNames(vaultIndex, vaultIndex.documents, current, {
+        writes: new Map([[tab.id, { content }]]),
+        onlyDocId: doc.id,
+      });
 
       return {
         ok: true,
@@ -1842,7 +1823,10 @@ export class Vault {
       tab.updatedAt = timestamp;
       tab.title = cleanTitle(title, tab.title);
       doc.updatedAt = timestamp;
-      await this.#publishNames(index, index.documents, current, new Map([[tab.id, { content: next }]]), doc.id);
+      await this.#publishNames(index, index.documents, current, {
+        writes: new Map([[tab.id, { content: next }]]),
+        onlyDocId: doc.id,
+      });
 
       return {
         ok: true,
