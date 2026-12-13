@@ -1,17 +1,19 @@
 import fsp from "node:fs/promises";
 import path from "node:path";
 
-// 変更通知のための Vault の見た目: index.json と docs/<フォルダ>/<ノート> の
-// ファイルごとの mtime と size。キーは "index" か "<フォルダ>/<ファイル名>"。
-// ファイルごとに持つのは、自分の書き込みだけを既知にするため（acknowledge）。
-// まとめて取り込むと、保存のあいだに iCloud から届いた別の端末の変更まで
-// 既知にしてしまい、エディタへ知らせ損ねる。
+// What the native host compares to report changes: mtime and size of each file,
+// index.json and docs/<folder>/<note>.yaml|.md (folders and notes are named after
+// titles). Keys are "index" or "<folder>/<file>".
+// Kept per file so that only our own writes are marked known (acknowledge).
+// Taking in the whole Vault at once would also mark a change from another device
+// that arrived over iCloud during the save, and the editor would never hear of it.
 
 const NOTE_FILE = /\.(?:yaml|md)$/;
 const INDEX_KEY = "index";
 
-// macOS は正規化の違う名前を同じファイルとして扱い、readdir は作ったときの
-// 形（iOS の NFD など）を返す。自分の書き込みと突き合わせられるように NFC にそろえる
+// macOS treats names in different Unicode normalizations as one file, and readdir
+// returns the form it was created in (NFD from iOS, for example). Use NFC so the
+// keys match our own writes
 function keyOf(folder, name) {
   return `${folder}/${name}`.normalize("NFC");
 }
@@ -20,27 +22,27 @@ function describe(stat) {
   return `${stat.mtimeMs}:${stat.size}`;
 }
 
-/** Map<key, "mtime:size">。Vault がまだなければ空。 */
+/** Map<key, "mtime:size">. Empty when the Vault does not exist yet. */
 export async function collectEntries(vault) {
   const entries = new Map();
-  const indexStat = await fsp.stat(vault.indexPath).catch(() => null);
+  const indexStat = await fsp.stat(vault.indexPath).catch(() => null); // catch-ok: no index.json yet
   if (indexStat) entries.set(INDEX_KEY, describe(indexStat));
 
-  const folders = await fsp.readdir(vault.docsDir, { withFileTypes: true }).catch(() => []);
+  const folders = await fsp.readdir(vault.docsDir, { withFileTypes: true }).catch(() => []); // catch-ok: no docs/ yet
   for (const folder of folders) {
     if (!folder.isDirectory()) continue;
     const dir = path.join(vault.docsDir, folder.name);
-    const names = await fsp.readdir(dir).catch(() => []);
+    const names = await fsp.readdir(dir).catch(() => []); // catch-ok: removed while we looked
     for (const name of names) {
       if (!NOTE_FILE.test(name)) continue;
-      const stat = await fsp.stat(path.join(dir, name)).catch(() => null);
+      const stat = await fsp.stat(path.join(dir, name)).catch(() => null); // catch-ok: removed while we looked
       if (stat?.isFile()) entries.set(keyOf(folder.name, name), describe(stat));
     }
   }
   return entries;
 }
 
-/** Vault の書き込んだパスを collectEntries のキーにする。対象外なら null。 */
+/** The collectEntries key for a path the Vault wrote, or null if not tracked. */
 export function entryKey(vault, file) {
   const resolved = path.resolve(file);
   if (resolved === vault.indexPath) return INDEX_KEY;
@@ -59,8 +61,8 @@ export function sameEntries(a, b) {
 }
 
 /**
- * known のうち keys（自分で書いた・消したファイル）だけを current に合わせた
- * 新しい Map。ほかのファイルの変化は残るので、次の比較で外部の変更として届く。
+ * A new Map where only keys (files we wrote or removed) follow current. Changes
+ * to other files stay, so the next comparison reports them as external.
  */
 export function acknowledge(known, current, keys) {
   const next = new Map(known);

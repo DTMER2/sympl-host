@@ -25,7 +25,7 @@ test("own writes become known, while a change from another device during the sav
   assert.ok(known.has("index") && known.has("A/tab.yaml") && known.has("B/tab.yaml"));
   written.clear();
 
-  // iOS の変更が届いた直後に、エディタが別のドキュメントを保存する
+  // A change from iOS arrives, then the editor saves the other document
   await fs.writeFile(path.join(root, "docs", "B", "tab.yaml"), "b: from another device\n");
   loaded.data.state.documents.find((doc) => doc.title === "A").tabs[0].content = "a: 2\n";
   await vault.saveState({
@@ -33,7 +33,7 @@ test("own writes become known, while a change from another device during the sav
     baseHashes: loaded.data.hashes,
     baseDocIds: loaded.data.baseDocIds,
   });
-  // 本文だけの保存では index.json の構造が変わらないので書かない
+  // A text-only save leaves the index structure as it is, so index.json is not written
   assert.deepEqual([...written].sort(), ["A/tab.yaml"]);
 
   const current = await collectEntries(vault);

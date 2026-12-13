@@ -1,6 +1,6 @@
 import fs from "node:fs";
 
-import { asNotesError, assert } from "./errors.js";
+import { asNotesError, assert, NotesError } from "./errors.js";
 import { describeLocation, setLocation } from "./location.js";
 import { Vault } from "./vault.js";
 import { acknowledge, collectEntries, entryKey, sameEntries } from "./vault-signature.js";
@@ -10,7 +10,7 @@ const HOST_VERSION = VERSION;
 const MAX_CHUNK_BYTES = 600_000;
 const DEBUG = Boolean(process.env.SYMPL_DEBUG || process.env.YAML_NOTES_DEBUG);
 
-// 自分（この host）が書いた・消したファイル。rememberOwnWrite で既知にする
+// Files this host wrote or removed. rememberOwnWrite marks them known
 const ownWrites = new Set();
 
 function openVault(root) {
@@ -23,7 +23,7 @@ function openVault(root) {
   return opened;
 }
 
-// 保存先の切り替え（setLocation）で入れ替える
+// Swapped out when the save location changes (setLocation)
 let vault = null;
 let watcher = null;
 let indexWatcher = null;
@@ -32,6 +32,11 @@ let watchTimer = null;
 let suppressUntil = 0;
 let knownEntries = new Map();
 let pendingNotify = false;
+
+// Write ops are processed one at a time in a single queue (so the save location cannot change mid-save)
+const WRITE_OPS = new Set(["save", "import", "saveImage", "setLocation"]);
+let writeQueue = Promise.resolve();
+const SHUTDOWN_DRAIN_MS = 25000;
 
 function debug(...args) {
   if (DEBUG) console.error("[sympl-host]", ...args);
@@ -49,8 +54,8 @@ function send(payload) {
   const json = JSON.stringify(payload);
   const body = Buffer.from(json, "utf8");
 
-  // Chrome の native messaging はホスト -> Chrome が 1MB まで。
-  // 大きい応答は base64 のチャンクに分ける。
+  // Chrome native messaging allows up to 1MB from host to Chrome.
+  // Large responses are split into base64 chunks.
   if (body.length <= MAX_CHUNK_BYTES) {
     sendRaw(payload);
     return;
@@ -81,10 +86,11 @@ function respond(id, data) {
   send({ id, ok: true, data });
 }
 
-// 自分で書いたファイルを「既知」にしておく。そうしないと抑止が明けたあと、
-// 自分の保存を外部の変更としてエディタへ送り返し、編集中の内容を読み込み直させてしまう。
-// 既知にするのは自分で書いたファイルだけ。保存のあいだに届いた別の端末
-// （iCloud の iOS など）や MCP の変更は残し、抑止が明けたら知らせる
+// Mark the files we wrote as known. Otherwise, once the suppression ends, our own
+// save is sent back to the editor as an external change and makes it reload what
+// is being edited. Only our own files: a change that arrived from another device
+// (iOS over iCloud) or the MCP server during the save stays, and is reported when
+// the suppression ends
 async function rememberOwnWrite() {
   const keys = [...ownWrites];
   ownWrites.clear();
@@ -96,58 +102,62 @@ function notifyChanged() {
   pendingNotify = true;
   clearTimeout(watchTimer);
 
-  // 自分の保存直後はイベントを抑える。ただし、その間に起きた外部変更を
-  // 捨てないように、抑止が終わってからもう一度確認する。
+  // Suppress events right after our own save. But to avoid dropping external changes
+  // that happened meanwhile, check once more after the suppression ends.
   const delay = Math.max(0, suppressUntil - Date.now()) + 250;
   watchTimer = setTimeout(() => {
-    void collectEntries(vault).then((entries) => {
-      if (Date.now() < suppressUntil) {
-        notifyChanged();
-        return;
-      }
-      if (!pendingNotify) return;
-      if (sameEntries(entries, knownEntries)) {
+    void collectEntries(vault)
+      .then((entries) => {
+        if (Date.now() < suppressUntil) {
+          notifyChanged();
+          return;
+        }
+        if (!pendingNotify) return;
+        if (sameEntries(entries, knownEntries)) {
+          pendingNotify = false;
+          return;
+        }
+        knownEntries = entries;
         pendingNotify = false;
-        return;
-      }
-      knownEntries = entries;
-      pendingNotify = false;
-      send({ event: "changed", at: Date.now() });
-    });
+        send({ event: "changed", at: Date.now() });
+      })
+      .catch((error) => debug("watch error", error));
   }, delay);
 }
 
-async function startPolling() {
+async function startPolling(v = vault) {
   if (pollTimer) return;
-  knownEntries = await collectEntries(vault);
+  knownEntries = await collectEntries(v);
   pollTimer = setInterval(() => {
-    void collectEntries(vault).then((entries) => {
-      if (sameEntries(entries, knownEntries)) return;
-      if (Date.now() < suppressUntil) return;
-      knownEntries = entries;
-      send({ event: "changed", at: Date.now() });
-    });
+    void collectEntries(v)
+      .then((entries) => {
+        if (sameEntries(entries, knownEntries)) return;
+        if (Date.now() < suppressUntil) return;
+        knownEntries = entries;
+        send({ event: "changed", at: Date.now() });
+      })
+      .catch((error) => debug("watch error", error));
   }, 1500);
 }
 
-async function startWatching() {
+async function startWatching(v = vault) {
   if (watcher || pollTimer) return;
-  await vault.ensure();
+  await v.ensure();
 
-  // Linux の再帰 fs.watch（Node 20/22）は、ファイルの inode を見張る。Vault は
-  // 一時ファイル + rename で保存するので、一度保存したファイルはそれ以降の変更が
-  // 通知されなくなる（CI で確認）。Linux では確実なポーリングを使う
+  // On Linux, recursive fs.watch (Node 20/22) watches the file inode. The Vault
+  // saves with a temp file + rename, so after a file is saved once, later changes
+  // are no longer reported (confirmed in CI). Use reliable polling on Linux
   if (process.platform === "linux") {
-    await startPolling();
-    debug("polling", vault.docsDir);
+    await startPolling(v);
+    debug("polling", v.docsDir);
     return;
   }
 
-  knownEntries = await collectEntries(vault);
+  knownEntries = await collectEntries(v);
 
   try {
     watcher = fs.watch(
-      vault.docsDir,
+      v.docsDir,
       { recursive: true, persistent: true },
       (_event, filename) => {
         if (!filename) return;
@@ -166,10 +176,10 @@ async function startWatching() {
     watcher.on("error", () => {
       watcher?.close();
       watcher = null;
-      void startPolling();
+      void startPolling(v).catch((error) => debug("watch error", error));
     });
 
-    indexWatcher = fs.watch(vault.root, { persistent: true }, (_event, filename) => {
+    indexWatcher = fs.watch(v.root, { persistent: true }, (_event, filename) => {
       if (filename && String(filename) !== "index.json") return;
       notifyChanged();
     });
@@ -177,9 +187,9 @@ async function startWatching() {
       indexWatcher?.close();
       indexWatcher = null;
     });
-    debug("watching", vault.docsDir);
+    debug("watching", v.docsDir);
   } catch {
-    await startPolling();
+    await startPolling(v);
   }
 }
 
@@ -197,7 +207,7 @@ function stopWatching() {
 async function handleMessage(message) {
   const { id, op } = message ?? {};
   if (!op) {
-    sendError(id, new Error("op がありません"));
+    sendError(id, new NotesError("INVALID_ARGUMENT", "op がありません"));
     return;
   }
 
@@ -212,8 +222,8 @@ async function handleMessage(message) {
         return;
 
       case "load": {
-        // 読み込みでも iCloud の競合を取り込んで書くことがある。その内容は応答に
-        // 含まれるので、外部の変更として知らせ直さない
+        // A load can write too (taking in iCloud conflict versions). That content
+        // is in the reply, so it is not reported again as an external change
         suppressUntil = Date.now() + 1200;
         const result = await vault.loadState();
         await rememberOwnWrite();
@@ -227,6 +237,8 @@ async function handleMessage(message) {
           state: message.state,
           baseHashes: message.baseHashes,
           baseDocIds: message.baseDocIds,
+          baseStructure: message.baseStructure,
+          altHashes: message.altHashes,
         });
         await rememberOwnWrite();
         respond(id, result.data);
@@ -274,10 +286,13 @@ async function handleMessage(message) {
         return;
       }
 
-      case "watch":
-        await startWatching();
-        respond(id, { watching: true, root: vault.root });
+      case "watch": {
+        // Even if the save location changes midway, this request uses the same vault to the end
+        const v = vault;
+        await startWatching(v);
+        respond(id, { watching: true, root: v.root });
         return;
+      }
 
       case "getLocation":
         respond(id, describeLocation(vault.root));
@@ -307,7 +322,7 @@ async function handleMessage(message) {
           confirm: message.confirm,
         });
         if (info.root !== vault.root) {
-          // 古い保存先の変更通知を止めて、新しい保存先を見張り直す
+          // Stop change notifications for the old location and watch the new one
           const watching = Boolean(watcher || pollTimer);
           stopWatching();
           vault = openVault(info.root);
@@ -322,19 +337,26 @@ async function handleMessage(message) {
         return;
 
       default:
-        sendError(id, new Error(`未知の op です: ${op}`));
+        sendError(id, new NotesError("INVALID_ARGUMENT", `未知の op です: ${op}`));
     }
   } catch (error) {
     debug("error", op, error);
-    // 失敗した保存の書き込みと巻き戻しも自分のもの。次の成功まで残さない
-    if (ownWrites.size > 0) await rememberOwnWrite().catch(() => {});
+    // The writes of a failed save are ours too; do not keep them until the next success
+    if (ownWrites.size > 0) await rememberOwnWrite().catch(() => {}); // catch-ok: the error being reported matters more
     sendError(id, error);
   }
 }
 
+function enqueueWrite(message) {
+  writeQueue = writeQueue
+    .then(() => handleMessage(message))
+    // Even if one fails, process the next request
+    .catch((error) => debug("write error", error));
+}
+
 /**
- * Chrome の native messaging host として stdin / stdout で話す。
- * Chrome は 1 つ目の引数に呼び出し元の拡張の origin を渡す。
+ * Speaks over stdin / stdout as a Chrome native messaging host.
+ * Chrome passes the calling extension's origin as the first argument.
  */
 export function runNativeHost() {
   vault = openVault();
@@ -356,28 +378,44 @@ export function runNativeHost() {
       try {
         message = JSON.parse(body.toString("utf8"));
       } catch (error) {
-        sendError(null, error);
+        // The id is unknown, so respond with null
+        sendError(null, new NotesError("INVALID_ARGUMENT", `要求を JSON として読めません: ${error?.message || error}`));
         continue;
       }
-      void handleMessage(message);
+      if (WRITE_OPS.has(message?.op)) {
+        enqueueWrite(message);
+      } else {
+        void handleMessage(message);
+      }
     }
   });
 
-  process.stdin.on("end", () => {
+  // Let a queued save finish before exiting (an interrupted save leaves index.json
+  // behind the files and a stale .lock). Bounded so a hung write cannot keep us alive.
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     stopWatching();
-    process.exit(0);
-  });
+    const timer = setTimeout(() => process.exit(0), SHUTDOWN_DRAIN_MS);
+    timer.unref();
+    writeQueue.then(() => process.exit(0), () => process.exit(0));
+  };
+
+  process.stdin.on("end", shutdown);
 
   process.stdout.on("error", (error) => {
-    // Chrome がポートを閉じた後に書き込むと EPIPE になる。静かに終了する。
-    if (error?.code === "EPIPE") process.exit(0);
+    // Writing after Chrome closes the port gives EPIPE. While draining, the replies
+    // cannot be delivered anyway, so ignore it; otherwise exit quietly.
+    if (error?.code === "EPIPE") {
+      // Drain the queued writes (bounded) instead of cutting a save short
+      if (!shuttingDown) shutdown();
+      return;
+    }
     debug("stdout error", error);
   });
 
-  process.on("SIGTERM", () => {
-    stopWatching();
-    process.exit(0);
-  });
+  process.on("SIGTERM", shutdown);
 
   debug("started", vault.root, process.argv[2] || "");
 }

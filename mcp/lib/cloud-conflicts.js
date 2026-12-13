@@ -1,9 +1,11 @@
-// iCloud Drive の競合版（NSFileVersion の unresolved conflict）を読み、解決済みにする。
+// Read iCloud Drive's conflict versions (NSFileVersion's unresolved conflicts) and
+// mark them resolved.
 //
-// 2 台の端末が同じファイルをほぼ同時に（または相手の書き込みが届く前に）書くと、
-// iCloud はどちらか 1 つをファイルとして残し、もう一方を「競合版」として脇へ置く。
-// 脇へ置かれた版の変更はファイルからは見えなくなるので、Vault が読み出して取り込む。
-// Node から NSFileVersion は呼べないため、macOS の osascript（JXA）を使う。
+// When two devices write the same file at about the same time (or before the
+// other's write arrives), iCloud keeps one as the file and sets the other aside
+// as a conflict version. Its change is no longer visible in the file, so the
+// Vault reads it out and takes it in. Node cannot call NSFileVersion, so this
+// uses macOS's osascript (JXA).
 import { execFile } from "node:child_process";
 
 const SCRIPT = `ObjC.import("Foundation");
@@ -38,7 +40,7 @@ function run(argv) {
         if (request.ids[file].includes(version.URL.path.js)) version.resolved = true;
         else remaining += 1;
       }
-      // 読んだあとに届いた版が残っていれば、次の回で取り込む
+      // A version that arrived after the read stays for the next scan
       if (remaining === 0) $.NSFileVersion.removeOtherVersionsOfItemAtURLError(url, null);
     }
   }
@@ -50,7 +52,7 @@ function runScript(request) {
     execFile(
       "/usr/bin/osascript",
       ["-l", "JavaScript", "-e", SCRIPT, JSON.stringify(request)],
-      // ロックを持ったまま待つので、ほかの操作のロック待ち（5 秒）より短く切る
+      // Runs outside the Vault lock; cut off so a stuck osascript does not hold up a load or save
       { maxBuffer: 64 * 1024 * 1024, timeout: 4000 },
       (error, stdout) => {
         if (error) {
@@ -68,9 +70,9 @@ function runScript(request) {
 }
 
 /**
- * macOS の iCloud Drive のフォルダなら NSFileVersion を使う実装、それ以外は null。
- *   list(files)  → { [file]: [{ id, content, savedBy }] }（競合版のあるファイルだけ）
- *   resolve(ids) → ids = { [file]: [id, …] } の版を解決済みにする
+ * The NSFileVersion implementation for a folder in macOS's iCloud Drive; null otherwise.
+ *   list(files)  → { [file]: [{ id, content, savedBy }] } (only files with conflict versions)
+ *   resolve(ids) → marks the versions ids = { [file]: [id, …] } resolved
  */
 export function cloudConflictsFor(root, platform = process.platform) {
   if (platform !== "darwin" || !String(root).includes("/Library/Mobile Documents/")) return null;
