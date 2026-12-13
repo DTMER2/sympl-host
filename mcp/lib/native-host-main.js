@@ -23,7 +23,11 @@ function openVault(root) {
   return opened;
 }
 
+<<<<<<< HEAD
 // Swapped out when the save location changes (setLocation)
+=======
+// 保存先の切り替え（setLocation）で入れ替える
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
 let vault = null;
 let watcher = null;
 let indexWatcher = null;
@@ -106,6 +110,7 @@ function notifyChanged() {
   // that happened meanwhile, check once more after the suppression ends.
   const delay = Math.max(0, suppressUntil - Date.now()) + 250;
   watchTimer = setTimeout(() => {
+<<<<<<< HEAD
     void collectEntries(vault)
       .then((entries) => {
         if (Date.now() < suppressUntil) {
@@ -122,11 +127,28 @@ function notifyChanged() {
         send({ event: "changed", at: Date.now() });
       })
       .catch((error) => debug("watch error", error));
+=======
+    void collectEntries(vault).then((entries) => {
+      if (Date.now() < suppressUntil) {
+        notifyChanged();
+        return;
+      }
+      if (!pendingNotify) return;
+      if (sameEntries(entries, knownEntries)) {
+        pendingNotify = false;
+        return;
+      }
+      knownEntries = entries;
+      pendingNotify = false;
+      send({ event: "changed", at: Date.now() });
+    });
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
   }, delay);
 }
 
 async function startPolling(v = vault) {
   if (pollTimer) return;
+<<<<<<< HEAD
   knownEntries = await collectEntries(v);
   pollTimer = setInterval(() => {
     void collectEntries(v)
@@ -137,6 +159,16 @@ async function startPolling(v = vault) {
         send({ event: "changed", at: Date.now() });
       })
       .catch((error) => debug("watch error", error));
+=======
+  knownEntries = await collectEntries(vault);
+  pollTimer = setInterval(() => {
+    void collectEntries(vault).then((entries) => {
+      if (sameEntries(entries, knownEntries)) return;
+      if (Date.now() < suppressUntil) return;
+      knownEntries = entries;
+      send({ event: "changed", at: Date.now() });
+    });
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
   }, 1500);
 }
 
@@ -153,7 +185,11 @@ async function startWatching(v = vault) {
     return;
   }
 
+<<<<<<< HEAD
   knownEntries = await collectEntries(v);
+=======
+  knownEntries = await collectEntries(vault);
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
 
   try {
     watcher = fs.watch(

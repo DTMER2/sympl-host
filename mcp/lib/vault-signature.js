@@ -2,13 +2,21 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 
 // What the native host compares to report changes: mtime and size of each file,
+<<<<<<< HEAD
 // index.json and docs/<folder>/<note>.yaml|.md (folders and notes are named after
 // titles). Keys are "index" or "<folder>/<file>".
+=======
+// index.json and docs/<docId>/<tabId>.yaml. Keys are "index" or "<docId>/<file>".
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
 // Kept per file so that only our own writes are marked known (acknowledge).
 // Taking in the whole Vault at once would also mark a change from another device
 // that arrived over iCloud during the save, and the editor would never hear of it.
 
+<<<<<<< HEAD
 const NOTE_FILE = /\.(?:yaml|md)$/;
+=======
+const NOTE_FILE = /\.yaml$/;
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
 const INDEX_KEY = "index";
 
 // macOS treats names in different Unicode normalizations as one file, and readdir

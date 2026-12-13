@@ -573,6 +573,7 @@ test("history keeps previous versions", async (t) => {
   assert.ok(contents.includes("v: 2\n"));
 });
 
+<<<<<<< HEAD
 test("a tab whose file is briefly missing stays in the index and is found again", async (t) => {
   const { vault, root, cleanup } = await makeVault();
   t.after(cleanup);
@@ -903,6 +904,8 @@ test("a deleted conflict copy is not made again from the same conflict version",
   assert.deepEqual(conflicts.resolved[file], ["theirs"]);
 });
 
+=======
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
 /* ---------- Fewer index.json writes, missing files, moves, iCloud conflicts ---------- */
 
 async function loadForSave(vault) {
@@ -914,6 +917,7 @@ function saveWith(vault, loaded) {
   return vault.saveState({ state: loaded.state, baseHashes: loaded.hashes, baseDocIds: loaded.baseDocIds });
 }
 
+<<<<<<< HEAD
 // The file a tab is saved in (folders and files are named after titles; see tabPath).
 // A tab the index does not list gets its id as the file name
 async function noteFile(vault, docId, tabId) {
@@ -923,6 +927,8 @@ async function noteFile(vault, docId, tabId) {
   return vault.tabPath(doc, tab, index.fileNames, index.noteFileExtension);
 }
 
+=======
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
 test("a save that only edits text does not write index.json; a new title does", async (t) => {
   const { vault, cleanup } = await makeVault();
   t.after(cleanup);
@@ -951,7 +957,11 @@ test("update times come from the tab files", async (t) => {
   const { document } = created.data;
   // Whole seconds: file systems keep less than a millisecond's precision differently
   const later = new Date(Math.floor(Date.now() / 1000) * 1000 + 60_000);
+<<<<<<< HEAD
   await fs.utimes(await noteFile(vault, document.id, document.tabs[0].id), later, later);
+=======
+  await fs.utimes(vault.tabPath(document.id, document.tabs[0].id), later, later);
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
 
   const { data } = await vault.loadState();
   assert.equal(data.state.documents[0].tabs[0].updatedAt, Math.floor(later.getTime()));
@@ -965,7 +975,11 @@ test("a tab whose file has not arrived yet stays, and nothing is written for it"
   t.after(cleanup);
   const created = await vault.createDocument({ title: "A", tabs: [{ title: "tab", content: "a: 1\n" }] });
   const { document } = created.data;
+<<<<<<< HEAD
   const file = await noteFile(vault, document.id, document.tabs[0].id);
+=======
+  const file = vault.tabPath(document.id, document.tabs[0].id);
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
   const loaded = await loadForSave(vault);
   await fs.rm(file); // iCloud has not delivered it yet
 
@@ -987,7 +1001,10 @@ test("a tab moved to another document keeps its content", async (t) => {
   const a = loaded.state.documents.find((doc) => doc.title === "A");
   const b = loaded.state.documents.find((doc) => doc.title === "B");
   const [tab] = a.tabs;
+<<<<<<< HEAD
   const oldFile = await noteFile(vault, a.id, tab.id);
+=======
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
   b.tabs.push(tab);
   loaded.state.documents = [b];
 
@@ -996,7 +1013,11 @@ test("a tab moved to another document keeps its content", async (t) => {
   const { data } = await vault.loadState();
   const moved = data.state.documents.find((doc) => doc.id === b.id).tabs.find((candidate) => candidate.id === tab.id);
   assert.equal(moved.content, "moved: 1\n");
+<<<<<<< HEAD
   assert.equal(await fs.access(oldFile).then(() => true, () => false), false);
+=======
+  assert.equal(await fs.access(vault.tabPath(a.id, tab.id)).then(() => true, () => false), false);
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
 });
 
 test("a listed tab with no file comes back from its trash copy", async (t) => {
@@ -1006,19 +1027,31 @@ test("a listed tab with no file comes back from its trash copy", async (t) => {
   const { document } = created.data;
   const tabId = document.tabs[0].id;
   // What an older version left after moving a tab between documents
+<<<<<<< HEAD
   const file = await noteFile(vault, document.id, tabId);
   await fs.rm(file);
+=======
+  await fs.rm(vault.tabPath(document.id, tabId));
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
   await fs.mkdir(path.join(root, ".trash"), { recursive: true });
   await fs.writeFile(path.join(root, ".trash", `2026-12-01T00-00-00-000Z-tab-${tabId}.yaml`), "keep: me\n");
 
   const { data } = await vault.loadState();
   assert.equal(data.state.documents[0].tabs[0].content, "keep: me\n");
   assert.deepEqual(data.recovered, [tabId]);
+<<<<<<< HEAD
   assert.equal(await fs.readFile(file, "utf8"), "keep: me\n");
   assert.ok(data.hashes[tabId]);
 });
 
 function fakeCloud(versions, { onList } = {}) {
+=======
+  assert.equal(await fs.readFile(vault.tabPath(document.id, tabId), "utf8"), "keep: me\n");
+  assert.ok(data.hashes[tabId]);
+});
+
+function fakeConflicts(versions, { onList } = {}) {
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
   const calls = { list: 0, resolved: [] };
   return {
     calls,
@@ -1035,7 +1068,11 @@ function fakeCloud(versions, { onList } = {}) {
 
 async function makeCloudVault(versions, options) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "sympl-cloud-"));
+<<<<<<< HEAD
   const cloud = fakeCloud(versions, options);
+=======
+  const cloud = fakeConflicts(versions, options);
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
   const vault = new Vault(root, { cloudConflicts: cloud, conflictScanIntervalMs: 0 });
   await vault.ensure();
   return { vault, root, cloud, cleanup: () => fs.rm(root, { recursive: true, force: true }) };
@@ -1048,7 +1085,11 @@ test("a tab file's conflict version with new content becomes a conflict copy, on
   const created = await vault.createDocument({ title: "A", tabs: [{ title: "memo", content: "mac: 1\n" }] });
   const { document } = created.data;
   const tabId = document.tabs[0].id;
+<<<<<<< HEAD
   const file = await noteFile(vault, document.id, tabId);
+=======
+  const file = vault.tabPath(document.id, tabId);
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
   versions = { [file]: [{ id: "v1", content: "iphone: 1\n" }] };
 
   const { data } = await vault.loadState();
@@ -1073,7 +1114,11 @@ test("a conflict version the tab already had (.history or now) adds no copy", as
   const loaded = await loadForSave(vault);
   loaded.state.documents[0].tabs[0].content = "v: 2\n";
   await saveWith(vault, loaded); // "v: 1" goes to .history
+<<<<<<< HEAD
   const file = await noteFile(vault, document.id, tabId);
+=======
+  const file = vault.tabPath(document.id, tabId);
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
   versions = { [file]: [{ id: "old", content: "v: 1\n" }, { id: "same", content: "v: 2\n" }] };
 
   const { data } = await vault.loadState();
@@ -1093,7 +1138,11 @@ test("index.json conflict versions bring back tabs; a version whose file is miss
     copy.documents[0].tabs.push({ id, title, createdAt: 1, updatedAt: 1 });
     return JSON.stringify(copy);
   };
+<<<<<<< HEAD
   await fs.writeFile(await noteFile(vault, document.id, "tab-arrived"), "b: 1\n");
+=======
+  await fs.writeFile(vault.tabPath(document.id, "tab-arrived"), "b: 1\n");
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
   versions = {
     [vault.indexPath]: [
       { id: "has-file", content: withTab("tab-arrived", "from iPhone") },
@@ -1120,7 +1169,11 @@ test("a conflict version of a tab deleted meanwhile is kept as a copy", async (t
   });
   const { document } = created.data;
   const gone = document.tabs[1];
+<<<<<<< HEAD
   const file = await noteFile(vault, document.id, gone.id);
+=======
+  const file = vault.tabPath(document.id, gone.id);
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
   versions = { [file]: [{ id: "v", content: "g: from iPhone\n" }] };
   // The tab is deleted on the Mac between the scan and taking the versions in
   deleteDuringScan = () => {
@@ -1154,6 +1207,7 @@ test("the conflict scan runs outside the lock and is spaced out", async (t) => {
   assert.equal(lockedDuringList, false, "osascript ran while holding the lock");
   assert.equal(cloud.lists, 1);
 });
+<<<<<<< HEAD
 
 test("editTab insert keeps the trailing-newline state and places blocks correctly", async () => {
   const { vault } = await makeVault();
@@ -1192,3 +1246,5 @@ test("editTab replaceText accepts a partial hash from a truncated read but repla
   assert.ok(after.content.includes("k5: five\n"));
   assert.ok(!after.hash.startsWith("partial:"));
 });
+=======
+>>>>>>> 507f19272eaff326c010d22b7145c61716133f03
